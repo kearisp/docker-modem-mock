@@ -90,6 +90,13 @@ describe("Router", (): void => {
         expect(res.body.version).toBe(version);
     });
 
+    it("should answer an unknown route with 501, without the version and the query", async (): Promise<void> => {
+        const res = await new Router().exec("GET", "/v1.48/nope?secret=1", {});
+
+        expect(res.statusCode).toBe(501);
+        expect(res.body).toEqual({message: "docker-modem-mock doesn't support GET /nope"});
+    });
+
     it("should not treat a non-version first segment as a version", async (): Promise<void> => {
         const router = new Router();
 

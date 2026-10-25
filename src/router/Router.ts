@@ -131,7 +131,9 @@ export class Router {
               [handler, params] = this.parseRoute(method, pathname);
 
         if(!handler) {
-            throw new Error(`Route ${method} ${path} not found`);
+            return new Response().status(501).send({
+                message: `docker-modem-mock doesn't support ${method} ${pathname}`
+            });
         }
 
         const request = new Request(

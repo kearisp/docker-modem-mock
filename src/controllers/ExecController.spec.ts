@@ -240,12 +240,12 @@ describe("ExecController", () => {
             expect(await output(container, "pwd")).toBe("/");
         });
 
-        it("should keep the replies when the name is the same", async () => {
+        it("should keep the replies when the rename fails", async () => {
             const {modem, run} = await createDocker(),
                   container = await run("app");
 
             modem.exec.for("app").reply({stdout: "ready"});
-            await container.rename({name: "app"});
+            await expect(container.rename({name: "app"})).rejects.toMatchObject({statusCode: 400});
 
             expect(await output(container, "ls")).toBe("ready");
         });

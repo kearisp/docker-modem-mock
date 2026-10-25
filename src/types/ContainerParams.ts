@@ -1,8 +1,8 @@
 export type ContainerParams = {
     name?: string;
     Image?: string;
-    Cmd?: string | string[];
-    Entrypoint?: string | string[];
+    Cmd?: string[];
+    Entrypoint?: string[];
     Env?: string[];
     User?: string;
     Tty?: boolean;

@@ -1,6 +1,8 @@
 import {Controller, Post, Param, Query} from "../http";
 import {HttpException} from "../exceptions/HttpException";
 import {DockerStorage} from "../makes/DockerStorage";
+import {getBuildPath} from "../utils/fixturePaths";
+import {parseReference} from "../utils/imageReference";
 
 
 type BuildQuery = {
@@ -21,29 +23,24 @@ export class BuildController {
             version: builderVersion = "1"
         } = query;
 
-        const [imageName, imageTag = "latest"] = tag.split(":");
+        const {repository: imageName, tag: imageTag = "latest"} = parseReference(tag);
 
         const fixture = this.storage.fixtures.find((fixture) => {
             return fixture.hasBuild(version, builderVersion, imageName, imageTag);
         });
 
         if(!fixture) {
-            throw new HttpException(500, "Fixture not found");
+            const path = getBuildPath(version, builderVersion, imageName, imageTag);
+
+            throw new HttpException(500, `Fixture "${path}" not found, record it with ModemRecorder`);
         }
 
         const stream = fixture.build(version, builderVersion, imageName, imageTag);
 
         stream.on("end", (): void => {
-            let image = this.storage.images.find((image) => {
-                return image.RepoTags.includes(`${imageName}:${imageTag}`);
-            });
-
-            if(!image) {
-                image = fixture.imageInspect(version, imageName, imageTag);
-            }
+            const image = fixture.imageInspect(version, imageName, imageTag);
 
             if(image) {
-                image.Created = new Date(image.Created).getTime();
                 this.storage.addImage(image);
             }
         });

@@ -1,4 +1,4 @@
-import {FileSystem} from "@wocker/core";
+import {FileSystem} from "@wocker/helpers";
 import Docker from "dockerode";
 import {Fixtures} from "../src/makes/Fixtures";
 import {ModemMock} from "../src/makes/ModemMock";

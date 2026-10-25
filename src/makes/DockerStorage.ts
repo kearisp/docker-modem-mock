@@ -3,26 +3,87 @@ import {Fixtures} from "./Fixtures";
 import {Container} from "../types/Container";
 import {Image} from "../types/Image";
 import {Port} from "../types/Port";
+import {EndpointSettings} from "../types/EndpointSettings";
 import {Network} from "../types/Network";
 import {DockerVolume} from "../types/DockerVolume";
 import {HttpException} from "../exceptions/HttpException";
 import {generateId} from "../utils/generateId";
+import {generateName} from "../utils/generateName";
+import {Filters, matchLabels, matchPattern, normalizeFilters} from "../utils/filters";
+import {formatReference, parseReference} from "../utils/imageReference";
+import {isTrue} from "../utils/isTrue";
+import {parseTime} from "../utils/parseTime";
 
 
 export const ANONYMOUS_LABEL = "com.docker.volume.anonymous";
 
-// Filters come either as an object of arrays or as a JSON string
-const normalizeFilters = (filters: unknown): Record<string, string[]> => {
-    const source = typeof filters === "string"
-        ? JSON.parse(filters)
-        : filters || {};
+const CONTAINER_FILTERS = ["ancestor", "before", "exited", "id", "label", "name", "network", "since", "status", "volume"];
 
-    return Object.fromEntries(
-        Object.entries<unknown>(source).map(([key, value]) => [
-            key,
-            (Array.isArray(value) ? value : Object.keys(value as object)).map(String)
-        ])
-    );
+// Docker knows these ones too, but the mock doesn't support them
+const UNSUPPORTED_CONTAINER_FILTERS = ["expose", "health", "is-task", "isolation", "publish"];
+
+const CONTAINER_STATUSES = ["created", "running", "paused", "restarting", "removing", "exited", "dead"];
+
+const IMAGE_FILTERS = ["before", "dangling", "label", "label!", "reference", "since", "until"];
+
+const PRUNE_IMAGE_FILTERS = ["dangling", "label", "label!", "until"];
+
+const NETWORK_FILTERS = ["dangling", "driver", "id", "label", "name", "scope", "type"];
+
+// For both containers and networks
+const PRUNE_FILTERS = ["label", "label!", "until"];
+
+const PREDEFINED_NETWORKS = ["bridge", "host", "none"];
+
+const BOOLEANS = ["true", "1", "false", "0"];
+
+const validateFilterKeys = (filters: Filters, allowed: string[]): void => {
+    for(const key of Object.keys(filters)) {
+        if(!allowed.includes(key)) {
+            throw new HttpException(400, `invalid filter '${key}'`);
+        }
+    }
+};
+
+const validateUntil = (values: string[]): void => {
+    for(const value of values) {
+        if(parseTime(value) === undefined) {
+            throw new HttpException(
+                400,
+                "invalid value for 'until' filter: failed to parse value as time or duration: " +
+                `invalid seconds "${value}": invalid syntax`
+            );
+        }
+    }
+};
+
+const buildPruneMatcher = (options: unknown) => {
+    const filters = normalizeFilters(options),
+          {label = [], "label!": excludedLabel = [], until = []} = filters;
+
+    validateFilterKeys(filters, PRUNE_FILTERS);
+    validateUntil(until);
+
+    return (created: Date, labels: {[key: string]: string} | null): boolean => {
+        return until.every((value) => created.getTime() <= (parseTime(value) as number))
+            && matchLabels(label, labels || {})
+            && (excludedLabel.length === 0 || !matchLabels(excludedLabel, labels || {}));
+    };
+};
+
+const getCreated = (image: Image): number => Date.parse(image.Created) || 0;
+
+const isIdPrefix = (prefix: string, id: string): boolean => {
+    return /^(sha256:)?[0-9a-f]+$/.test(prefix) && id.startsWith(`sha256:${prefix.replace(/^sha256:/, "")}`);
+};
+
+// "*" and "?" don't match a slash, and the tag may be omitted
+const matchReference = (pattern: string, tag: string): boolean => {
+    const regex = new RegExp(`^${
+        pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\\\*/g, "[^/]*").replace(/\\\?/g, "[^/]")
+    }$`);
+
+    return regex.test(tag) || regex.test(parseReference(tag).repository);
 };
 
 export class DockerStorage {
@@ -37,66 +98,153 @@ export class DockerStorage {
     }
 
     public listContainer(options: DockerService.ListContainerOptions = {}) {
-        const {
-            all,
-            filters: {
-                name: nameFilters,
-                status: statusFilters,
-                label: labels
-            } = {}
-        } = options;
+        const filters = normalizeFilters(options.filters),
+              limit = Number(options.limit ?? 0);
 
-        return this.containers.filter((container) => {
-            if(nameFilters) {
-                const normalizedName = container.Name.startsWith("/")
-                    ? container.Name.substring(1)
-                    : container.Name;
+        if(!Number.isInteger(limit)) {
+            throw new HttpException(400, `strconv.Atoi: parsing "${options.limit}": invalid syntax`);
+        }
 
-                if(!nameFilters.includes(normalizedName)) {
-                    return false;
-                }
+        this.validateContainerFilters(filters);
+
+        // Like in Docker, both the limit and the status filter count the stopped containers too
+        const all = isTrue(options.all) || limit > 0 || !!filters.status?.length;
+
+        const getIndex = (idOrName: string): number => {
+            const container = this.getContainer(idOrName);
+
+            if(!container) {
+                throw new HttpException(404, `No such container: ${idOrName}`);
             }
 
-            if(statusFilters && !statusFilters.includes(container.State.Status)) {
-                return false;
-            }
+            return this.containers.indexOf(container);
+        };
 
-            if(labels) {
-                const hasLabel = labels.reduce((res, label) => {
-                    if(!res) {
-                        return res;
-                    }
+        const before = filters.before?.length ? getIndex(filters.before[0]) : Infinity,
+              since = filters.since?.length ? getIndex(filters.since[0]) : -1;
 
-                    const [key, value] = label.split("=");
+        // The newest container goes first
+        const containers = this.containers.filter((container, index) => {
+            return (all || container.State.Running)
+                && index < before
+                && index > since
+                && this.matchContainer(container, filters);
+        }).reverse();
 
-                    if(!container.Config.Labels[key]) {
-                        return false;
-                    }
+        return limit > 0 ? containers.slice(0, limit) : containers;
+    }
 
-                    if(value && container.Config.Labels[key] !== value) {
-                        return false;
-                    }
+    /** The containers that prune removes. */
+    public getStoppedContainers(options: DockerService.PruneContainersOptions = {}): Container[] {
+        const matches = buildPruneMatcher(options.filters);
 
-                    return res;
-                }, true);
-
-                if(!hasLabel) {
-                    return false;
-                }
-            }
-
-            if(all) {
-                return true;
-            }
-
-            return container.State.Running;
+        return this.containers.filter(({State, Created, Config}) => {
+            return !State.Running && matches(Created, Config.Labels);
         });
     }
 
-    public getContainer(id: string) {
-        return this.containers.find((container) => {
-            return container.Id === id;
-        });
+    protected validateContainerFilters(filters: Filters): void {
+        for(const key of Object.keys(filters)) {
+            if(UNSUPPORTED_CONTAINER_FILTERS.includes(key)) {
+                throw new HttpException(501, `docker-modem-mock doesn't support the filter '${key}'`);
+            }
+
+            if(!CONTAINER_FILTERS.includes(key)) {
+                throw new HttpException(400, `invalid filter '${key}'`);
+            }
+        }
+
+        for(const status of filters.status || []) {
+            if(!CONTAINER_STATUSES.includes(status)) {
+                throw new HttpException(
+                    400,
+                    `invalid filter 'status=${status}': invalid value for state (${status}): ` +
+                    `must be one of ${CONTAINER_STATUSES.join(", ")}`
+                );
+            }
+        }
+
+        for(const code of filters.exited || []) {
+            if(!/^[+-]?\d+$/.test(code)) {
+                throw new HttpException(400, `invalid filter 'exited=${code}': strconv.Atoi: parsing "${code}": invalid syntax`);
+            }
+        }
+    }
+
+    protected matchContainer(container: Container, filters: Filters): boolean {
+        const matchAny = (key: string, matches: (value: string) => boolean): boolean => {
+            return !filters[key]?.length || filters[key].some(matches);
+        };
+
+        return matchAny("id", (id) => container.Id.startsWith(id))
+            && matchAny("name", (name) => matchPattern(name, container.Name) || matchPattern(name, `/${container.Name}`))
+            && matchAny("status", (status) => container.State.Status === status)
+            && matchAny("exited", (code) => {
+                return container.State.Status === "exited" && container.State.ExitCode === parseInt(code);
+            })
+            && matchAny("network", (network) => {
+                return Object.entries(container.NetworkSettings.Networks).some(([name, {NetworkID}]) => {
+                    return name === network || NetworkID === network;
+                });
+            })
+            && matchAny("volume", (volume) => {
+                return container.Mounts.some(({Name, Destination}) => Name === volume || Destination === volume);
+            })
+            && matchAny("ancestor", (image) => this.isImageOf(container, image))
+            && matchLabels(filters.label || [], container.Config.Labels);
+    }
+
+    protected isImageOf(container: Container, idOrTag: string): boolean {
+        return this.getImage(idOrTag)?.Id === container.Image || isIdPrefix(idOrTag, container.Image);
+    }
+
+    /** Like Docker, looks for a full id first, then for a name, then for the beginning of an id. */
+    public getContainer(idOrName: string): Container | undefined {
+        const container = this.containers.find(({Id}) => Id === idOrName)
+            ?? this.getContainerByName(idOrName);
+
+        if(container || !idOrName) {
+            return container;
+        }
+
+        const matches = this.containers.filter(({Id}) => Id.startsWith(idOrName));
+
+        if(matches.length > 1) {
+            throw new HttpException(400, `multiple IDs found with provided prefix: ${idOrName}`);
+        }
+
+        return matches[0];
+    }
+
+    public getContainerByName(name: string): Container | undefined {
+        const normalizedName = name.replace(/^\//, "");
+
+        return this.containers.find(({Name}) => Name === normalizedName);
+    }
+
+    /** Returns the name without the leading slash, or a generated one if it's empty. */
+    public resolveContainerName(name?: string): string {
+        if(!name) {
+            return generateName((name) => !!this.getContainerByName(name));
+        }
+
+        const normalizedName = name.replace(/^\//, "");
+
+        if(!/^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/.test(normalizedName)) {
+            throw new HttpException(400, `Invalid container name (${name}), only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed`);
+        }
+
+        const existing = this.getContainerByName(normalizedName);
+
+        if(existing) {
+            throw new HttpException(
+                409,
+                `Conflict. The container name "/${normalizedName}" is already in use by container "${existing.Id}". ` +
+                "You have to remove (or rename) that container to be able to reuse that name."
+            );
+        }
+
+        return normalizedName;
     }
 
     public addContainer(container: Container) {
@@ -113,122 +261,249 @@ export class DockerStorage {
         return port;
     }
 
-    public getImageById(id: string) {
-        return this.images.find(image => image.Id === id);
+    /** Looks for a full id first, then for a name with a tag (`latest` by default) or a digest, then for the beginning of an id. */
+    public getImage(idOrName: string): Image | undefined {
+        const byId = this.images.find(({Id}) => Id === idOrName || Id === `sha256:${idOrName}`);
+
+        if(byId) {
+            return byId;
+        }
+
+        const name = formatReference(parseReference(idOrName)),
+              byName = this.images.find(({RepoTags, RepoDigests = []}) => RepoTags.includes(name) || RepoDigests.includes(name));
+
+        if(byName) {
+            return byName;
+        }
+
+        const matches = this.images.filter(({Id}) => isIdPrefix(idOrName, Id));
+
+        return matches.length === 1 ? matches[0] : undefined;
     }
 
-    public getImage(tag: string) {
-        return this.images.find((image) => {
-            return image.RepoTags.includes(tag);
+    /** The same as `getImage`, but a missing image is an error. */
+    public resolveImage(idOrName: string): Image {
+        const image = this.getImage(idOrName);
+
+        if(!image) {
+            const name = idOrName.startsWith("sha256:") ? idOrName : formatReference(parseReference(idOrName));
+
+            throw new HttpException(404, `No such image: ${name}`);
+        }
+
+        return image;
+    }
+
+    /** An image that already exists only gets the new tags. */
+    public addImage(image: Image): void {
+        let target = this.images.find(({Id}) => Id === image.Id);
+
+        if(!target) {
+            target = {...image, RepoTags: []};
+            this.images.push(target);
+        }
+
+        for(const tag of image.RepoTags || []) {
+            if(tag !== "<none>:<none>") {
+                this.tagImage(target, tag);
+            }
+        }
+    }
+
+    /** A tag belongs to one image, so it's taken away from the previous one. */
+    public tagImage(image: Image, tag: string): void {
+        for(const other of this.images) {
+            if(other !== image) {
+                this.untagImage(other, tag);
+            }
+        }
+
+        if(image.RepoTags.includes(tag)) {
+            return;
+        }
+
+        image.RepoTags = [...image.RepoTags, tag];
+
+        const {repository} = parseReference(tag),
+              digests = image.RepoDigests || [];
+
+        if(!digests.some((digest) => digest.startsWith(`${repository}@`))) {
+            image.RepoDigests = [...digests, `${repository}@${digests[0]?.split("@")[1] ?? image.Id}`];
+        }
+    }
+
+    public untagImage(image: Image, tag: string): void {
+        if(!image.RepoTags.includes(tag)) {
+            return;
+        }
+
+        const {repository} = parseReference(tag);
+
+        image.RepoTags = image.RepoTags.filter((other) => other !== tag);
+
+        if(!image.RepoTags.some((other) => parseReference(other).repository === repository)) {
+            image.RepoDigests = image.RepoDigests?.filter((digest) => !digest.startsWith(`${repository}@`));
+        }
+    }
+
+    public removeImage(image: Image): void {
+        this.images = this.images.filter((other) => other !== image);
+    }
+
+    public getImageUsers(image: Image): Container[] {
+        return this.containers.filter((container) => container.Image === image.Id);
+    }
+
+    public getImages(options: DockerService.ImagesOptions = {}): Image[] {
+        const filters = normalizeFilters(options.filters);
+
+        this.validateImageFilters(filters, IMAGE_FILTERS);
+
+        const before = filters.before?.length ? getCreated(this.resolveImage(filters.before[0])) : Infinity,
+              since = filters.since?.length ? getCreated(this.resolveImage(filters.since[0])) : -Infinity;
+
+        // The newest image goes first
+        return [...this.images].reverse().sort((a, b) => getCreated(b) - getCreated(a)).filter((image) => {
+            return getCreated(image) < before
+                && getCreated(image) > since
+                && this.matchImage(image, filters);
         });
     }
 
-    public addImage(image: Image) {
-        this.images.push(image);
-    }
+    /** The images that prune removes: only the ones without tags, unless `dangling` is `false`. */
+    public getUnusedImages(options: DockerService.PruneImagesOptions = {}): Image[] {
+        const {dangling, ...filters} = normalizeFilters(options.filters);
 
-    public getImages(options: DockerService.ImagesOptions = {}) {
-        const {
-            filters: {
-                before,
-                since,
-                label,
-                reference,
-                dangling,
-                until
-            } = {}
-        } = options;
+        this.validateImageFilters({dangling: dangling || [], ...filters}, PRUNE_IMAGE_FILTERS);
+
+        const onlyDangling = !dangling?.length || isTrue(dangling[0]);
 
         return this.images.filter((image) => {
-            if(reference && reference.length > 0) {
-                const matches = reference.some((ref) => {
-                    return image.RepoTags.some((tag) => {
-                        if(ref.includes("*") || ref.includes("?")) {
-                            const regex = new RegExp("^" + ref.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\\\*/g, ".*").replace(/\\\?/g, ".") + "$");
-                            return regex.test(tag);
-                        }
-
-                        return tag === ref || tag.startsWith(ref + ":");
-                    });
-                });
-
-                if(!matches)
-                    return false;
-            }
-
-            if(before && before.length > 0) {
-                const referenceImage = this.getImageByIdOrTag(before[0]);
-
-                if(referenceImage && image.Created >= referenceImage.Created) {
-                    return false;
-                }
-            }
-
-            if(since && since.length > 0) {
-                const referenceImage = this.getImageByIdOrTag(since[0]);
-
-                if(referenceImage && image.Created <= referenceImage.Created) {
-                    return false;
-                }
-            }
-
-            if(until && until.length > 0) {
-                const untilDate = new Date(until[0]).getTime();
-
-                if(!isNaN(untilDate) && image.Created > untilDate) {
-                    return false;
-                }
-            }
-
-            if(label && label.length > 0) {
-                const matchesLabels = label.every((lbl) => {
-                    const [key, value] = lbl.split("=");
-
-                    if(value !== undefined) {
-                        return image.Labels[key] === value;
-                    }
-
-                    return image.Labels.hasOwnProperty(key);
-                });
-
-                if(!matchesLabels)
-                    return false;
-            }
-
-            if(dangling && dangling.length > 0) {
-                const isDangling = image.RepoTags.length === 0 || image.RepoTags.includes("<none>:<none>");
-                const filterValue = dangling[0] === "true";
-
-                if(isDangling !== filterValue)
-                    return false;
-            }
-
-            return true;
+            return this.getImageUsers(image).length === 0
+                && (!onlyDangling || image.RepoTags.length === 0)
+                && this.matchImage(image, filters);
         });
     }
 
-    public getImageByIdOrTag(idOrTag: string) {
-        return this.images.find(image =>
-            image.Id === idOrTag ||
-            image.Id.startsWith(idOrTag) ||
-            image.RepoTags.includes(idOrTag)
-        );
+    protected validateImageFilters(filters: Filters, allowed: string[]): void {
+        validateFilterKeys(filters, allowed);
+
+        if(filters.dangling?.some((value) => !BOOLEANS.includes(value))) {
+            throw new HttpException(400, `invalid filter 'dangling=[${filters.dangling.join(" ")}]'`);
+        }
+
+        validateUntil(filters.until || []);
     }
 
-    public getNetwork(idOrName: string) {
-        return this.networks.find((network) => {
-            return network.Id === idOrName ||
-                network.Id.startsWith(idOrName) ||
-                network.Name === idOrName;
-        });
+    protected matchImage(image: Image, filters: Filters): boolean {
+        const {
+            reference = [],
+            dangling = [],
+            until = [],
+            label = [],
+            "label!": excludedLabel = []
+        } = filters;
+
+        const labels = image.Config.Labels || {};
+
+        return (reference.length === 0 || reference.some((pattern) => image.RepoTags.some((tag) => matchReference(pattern, tag))))
+            && (dangling.length === 0 || dangling.some((value) => isTrue(value) === (image.RepoTags.length === 0)))
+            && until.every((value) => getCreated(image) <= (parseTime(value) as number))
+            && matchLabels(label, labels)
+            && (excludedLabel.length === 0 || !matchLabels(excludedLabel, labels));
     }
 
-    public addNetwork(network: Network) {
+    /** Looks for a full id first, then for a name, then for the beginning of an id. */
+    public getNetwork(idOrName: string): Network | undefined {
+        const network = this.networks.find(({Id}) => Id === idOrName)
+            ?? this.networks.find(({Name}) => Name === idOrName);
+
+        if(network || !idOrName) {
+            return network;
+        }
+
+        const matches = this.networks.filter(({Id}) => Id.startsWith(idOrName));
+
+        if(matches.length > 1) {
+            throw new HttpException(400, `network ${idOrName} is ambiguous (${matches.length} matches found based on ID prefix)`);
+        }
+
+        return matches[0];
+    }
+
+    public addNetwork(network: Network): void {
         this.networks.push(network);
     }
 
-    public listNetworks() {
-        return this.networks;
+    public removeNetwork(network: Network): void {
+        this.networks = this.networks.filter((other) => other !== network);
+    }
+
+    public isPredefinedNetwork({Name}: Network): boolean {
+        return PREDEFINED_NETWORKS.includes(Name);
+    }
+
+    /** Like in Docker, a container takes part in its networks only while it's running. */
+    public getNetworkUsers(network: Network): {container: Container; endpoint: EndpointSettings}[] {
+        return this.containers.filter(({State}) => State.Running).flatMap((container) => {
+            return Object.values(container.NetworkSettings.Networks)
+                .filter(({NetworkID}) => NetworkID === network.Id)
+                .map((endpoint) => ({container, endpoint}));
+        });
+    }
+
+    public listNetworks(options: DockerService.ListNetworksOptions = {}): Network[] {
+        const filters = normalizeFilters(options.filters);
+
+        validateFilterKeys(filters, NETWORK_FILTERS);
+
+        if(filters.dangling?.some((value) => !BOOLEANS.includes(value))) {
+            throw new HttpException(
+                400,
+                "invalid value for filter 'dangling', must be \"true\" (or \"1\"), or \"false\" (or \"0\")"
+            );
+        }
+
+        const type = filters.type?.find((value) => !["builtin", "custom"].includes(value));
+
+        if(type !== undefined) {
+            throw new HttpException(500, `invalid filter: 'type'='${type}'`);
+        }
+
+        const matchAny = (key: string, matches: (value: string) => boolean): boolean => {
+            return !filters[key]?.length || filters[key].some(matches);
+        };
+
+        return this.networks.filter((network) => {
+            const isPredefined = this.isPredefinedNetwork(network);
+
+            return matchAny("id", (id) => matchPattern(id, network.Id))
+                && matchAny("name", (name) => matchPattern(name, network.Name))
+                && matchAny("driver", (driver) => network.Driver === driver)
+                && matchAny("scope", (scope) => network.Scope === scope)
+                && matchAny("type", (type) => (type === "builtin") === isPredefined)
+                && matchAny("dangling", (value) => {
+                    return isTrue(value) === (!isPredefined && this.getNetworkUsers(network).length === 0);
+                })
+                && matchLabels(filters.label || [], network.Labels);
+        });
+    }
+
+    /** Removes the custom networks without running containers and returns their names. */
+    public pruneNetworks(options: DockerService.PruneNetworksOptions = {}): string[] {
+        const matches = buildPruneMatcher(options.filters);
+
+        const networks = this.networks.filter((network) => {
+            return !this.isPredefinedNetwork(network)
+                && this.getNetworkUsers(network).length === 0
+                && matches(network.Created, network.Labels);
+        });
+
+        for(const network of networks) {
+            this.removeNetwork(network);
+        }
+
+        return networks.map(({Name}) => Name);
     }
 
     public getVolume(name: string) {
@@ -367,35 +642,15 @@ export class DockerStorage {
             dangling = []
         } = filters;
 
-        // Docker matches the name and driver filters as regular expressions
-        const matches = (pattern: string, value: string): boolean => {
-            try {
-                return new RegExp(pattern).test(value);
-            }
-            catch(_err) {
-                return value.includes(pattern);
-            }
-        };
-
-        if(names.length > 0 && !names.some((pattern) => matches(pattern, volume.Name))) {
+        if(names.length > 0 && !names.some((pattern) => matchPattern(pattern, volume.Name))) {
             return false;
         }
 
-        if(drivers.length > 0 && !drivers.some((pattern) => matches(pattern, volume.Driver))) {
+        if(drivers.length > 0 && !drivers.some((pattern) => matchPattern(pattern, volume.Driver))) {
             return false;
         }
 
-        const hasLabels = labels.every((label) => {
-            const [key, value] = label.split("=");
-
-            if(!(key in volume.Labels)) {
-                return false;
-            }
-
-            return value === undefined || volume.Labels[key] === value;
-        });
-
-        if(!hasLabels) {
+        if(!matchLabels(labels, volume.Labels)) {
             return false;
         }
 
@@ -411,7 +666,7 @@ export class DockerStorage {
     }
 
     protected seedDefaultNetworks(): void {
-        for(const name of ["bridge", "host", "none"]) {
+        for(const name of PREDEFINED_NETWORKS) {
             this.networks.push({
                 Id: generateId(),
                 Name: name,
@@ -421,6 +676,7 @@ export class DockerStorage {
                 Internal: false,
                 Attachable: false,
                 Ingress: false,
+                EnableIPv4: true,
                 EnableIPv6: false,
                 IPAM: {
                     Driver: "default",
@@ -510,12 +766,13 @@ export namespace DockerService {
     };
 
     export type ListContainerOptions = {
-        all?: boolean;
-        filters?: {
-            name?: string[];
-            status?: string[];
-            label?: string[];
-        };
+        all?: boolean | string | number;
+        limit?: string | number;
+        filters?: unknown;
+    };
+
+    export type PruneContainersOptions = {
+        filters?: unknown;
     };
 
     export type ImagesOptions = {
@@ -523,13 +780,18 @@ export namespace DockerService {
         digests?: boolean;
         manifests?: boolean;
         "shared-size"?: boolean;
-        filters?: {
-            reference?: string[];
-            since?: string[];
-            before?: string[];
-            label?: string[];
-            dangling?: string[];
-            until?: string[];
-        };
+        filters?: unknown;
+    };
+
+    export type PruneImagesOptions = {
+        filters?: unknown;
+    };
+
+    export type ListNetworksOptions = {
+        filters?: unknown;
+    };
+
+    export type PruneNetworksOptions = {
+        filters?: unknown;
     };
 }

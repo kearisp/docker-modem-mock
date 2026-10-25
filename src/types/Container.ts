@@ -12,9 +12,41 @@ export type PortBindings = {
     }[];
 };
 
+export type ContainerConfig = {
+    Hostname: string;
+    Domainname: string;
+    User: string;
+    AttachStdin: boolean;
+    AttachStdout: boolean;
+    AttachStderr: boolean;
+    Tty: boolean;
+    OpenStdin: boolean;
+    StdinOnce: boolean;
+    Env: string[];
+    Cmd: string[] | null;
+    Entrypoint: string[] | null;
+    /** The name from the create request. */
+    Image: string;
+    WorkingDir: string;
+    ExposedPorts: {
+        [port: string]: {};
+    };
+    Labels: {
+        [key: string]: string;
+    };
+    Volumes: {
+        [path: string]: {};
+    } | null;
+    Healthcheck?: Record<string, any>;
+    StopSignal?: string;
+    StopTimeout?: number;
+    Shell?: string[];
+};
+
 export type Container = {
     Id: string;
     Name: string;
+    /** The id of the image. */
     Image: string;
     State: {
         Status: ContainerStatus;
@@ -32,21 +64,10 @@ export type Container = {
         NetworkMode: string;
         PortBindings: PortBindings;
         Binds: string[] | null;
-        Mounts: MountConfig[] | null;
+        Mounts?: MountConfig[];
+        [key: string]: any;
     };
-    Config: {
-        Image: string;
-        Tty: boolean;
-        ExposedPorts: {
-            [port: string]: {};
-        };
-        Labels: {
-            [key: string]: string;
-        };
-        Volumes: {
-            [path: string]: {};
-        } | null;
-    };
+    Config: ContainerConfig;
     Mounts: ContainerMount[];
     NetworkSettings: {
         Networks: {

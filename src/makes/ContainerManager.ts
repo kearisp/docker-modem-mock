@@ -16,6 +16,8 @@ const WAIT_CONDITIONS = ["not-running", "next-exit", "removed"];
 export class ContainerManager implements ContainersControl {
     protected scenarios: ContainerManager.Scenario[] = [];
     protected waiters: ContainerManager.Waiter[] = [];
+    /** By the ids of the containers that were removed because of `AutoRemove`. */
+    protected removedExitCodes = new Map<string, number>();
 
     public constructor(
         protected readonly storage: DockerStorage,
@@ -41,14 +43,21 @@ export class ContainerManager implements ContainersControl {
         this.finish(container, exitCode);
     }
 
+    public stdin(nameOrId: string): Buffer {
+        return this.logs.getInput(this.find(nameOrId));
+    }
+
     public async start(container: Container): Promise<void> {
         const previous = {...container.State},
               startedAt = new Date();
+
+        this.logs.start(container);
 
         Object.assign(container.State, {
             Running: true,
             Status: ContainerStatus.RUNNING,
             StartedAt: startedAt,
+            Error: "",
             ExitCode: 0
         });
 
@@ -92,7 +101,8 @@ export class ContainerManager implements ContainersControl {
         }
     }
 
-    public finish(container: Container, exitCode: number): void {
+    /** A container created with `AutoRemove` is removed too, unless it's about to start again. */
+    public finish(container: Container, exitCode: number, {keep = false}: {keep?: boolean} = {}): void {
         if(!container.State.Running) {
             return;
         }
@@ -108,12 +118,40 @@ export class ContainerManager implements ContainersControl {
         this.exec.stopContainer(container);
         this.logs.end(container);
         this.resolveWaiters(container, ({condition}) => condition !== "removed");
+
+        if(container.HostConfig.AutoRemove && !keep) {
+            this.removedExitCodes.set(container.Id, exitCode);
+            this.remove(container, {volumes: true});
+        }
     }
 
-    public remove(container: Container): void {
-        this.finish(container, 137);
+    public remove(container: Container, {volumes = false}: {volumes?: boolean} = {}): void {
+        this.storage.containers = this.storage.containers.filter((other) => other !== container);
+
+        this.finish(container, 137, {keep: true});
         this.resolveWaiters(container, () => true);
         this.logs.remove(container);
+
+        if(!volumes) {
+            return;
+        }
+
+        // Only anonymous volumes are removed along with the container, and only if nobody else uses them
+        for(const mount of container.Mounts) {
+            const volume = mount.Name ? this.storage.getVolume(mount.Name) : undefined;
+
+            if(volume && this.storage.isAnonymousVolume(volume) && this.storage.getVolumeUsers(volume.Name).length === 0) {
+                this.storage.removeVolume(volume.Name);
+            }
+        }
+    }
+
+    /**
+     * A container of the mock may exit and be removed before its start request is over, so nobody would have time to wait
+     * for it. That's why, unlike in Docker, the exit code is still available after `AutoRemove`.
+     */
+    public getRemovedExitCode(id: string): number | undefined {
+        return this.removedExitCodes.get(id);
     }
 
     public async wait(container: Container, condition: string = "not-running", signal?: AbortSignal): Promise<number> {
@@ -159,6 +197,7 @@ export class ContainerManager implements ContainersControl {
 
         this.scenarios = [];
         this.waiters = [];
+        this.removedExitCodes.clear();
 
         for(const waiter of waiters) {
             waiter.reject(new Error("ModemMock has been reset"));
@@ -166,7 +205,7 @@ export class ContainerManager implements ContainersControl {
     }
 
     protected find(nameOrId: string): Container {
-        const container = this.storage.containers.find(({Id, Name}) => Id === nameOrId || Name === nameOrId);
+        const container = this.storage.getContainer(nameOrId);
 
         if(!container) {
             throw new Error(`No such container: ${nameOrId}`);

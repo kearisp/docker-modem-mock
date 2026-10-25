@@ -42,14 +42,12 @@ describe("pipes", (): void => {
     });
 
     it("ImagePipe should resolve an image by tag", (): void => {
-        const image = {Id: "i", RepoTags: ["node:23"]} as Image;
+        storage.addImage({Id: "i", RepoTags: ["node:23"]} as Image);
 
-        storage.addImage(image);
-
-        expect(new ImagePipe(storage).transform("node:23")).toBe(image);
+        expect(new ImagePipe(storage).transform("node:23")).toMatchObject({Id: "i", RepoTags: ["node:23"]});
     });
 
     it("ImagePipe should throw 404 for an unknown image", (): void => {
-        expect(() => new ImagePipe(storage).transform("nope:1")).toThrow("Image nope:1 not found");
+        expect(() => new ImagePipe(storage).transform("nope:1")).toThrow("No such image: nope:1");
     });
 });
