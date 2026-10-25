@@ -2,7 +2,7 @@
     "name": "docker-modem-mock",
     "description": "A mock implementation of docker-modem for testing purposes",
     "type": "commonjs",
-    "version": "0.0.16",
+    "version": "0.0.17",
     "author": "Kris Papercut <krispcut@gmail.com>",
     "license": "MIT",
     "main": "./lib/index.js",
@@ -30,7 +30,8 @@
         "docker-modem": "^5.0.7"
     },
     "dependencies": {
-        "@wocker/core": "^1.0.27"
+        "@wocker/core": "^1.0.27",
+        "@wocker/helpers": "^1.0.0"
     },
     "devDependencies": {
         "@types/dockerode": "^4.0.2",

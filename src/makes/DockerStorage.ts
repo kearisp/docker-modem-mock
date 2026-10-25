@@ -4,14 +4,33 @@ import {Container} from "../types/Container";
 import {Image} from "../types/Image";
 import {Port} from "../types/Port";
 import {Network} from "../types/Network";
+import {DockerVolume} from "../types/DockerVolume";
+import {HttpException} from "../exceptions/HttpException";
 import {generateId} from "../utils/generateId";
 
+
+export const ANONYMOUS_LABEL = "com.docker.volume.anonymous";
+
+// Filters come either as an object of arrays or as a JSON string
+const normalizeFilters = (filters: unknown): Record<string, string[]> => {
+    const source = typeof filters === "string"
+        ? JSON.parse(filters)
+        : filters || {};
+
+    return Object.fromEntries(
+        Object.entries<unknown>(source).map(([key, value]) => [
+            key,
+            (Array.isArray(value) ? value : Object.keys(value as object)).map(String)
+        ])
+    );
+};
 
 export class DockerStorage {
     public containers: Container[] = [];
     public images: Image[] = [];
     public fixtures: Fixtures[] = [];
     public networks: Network[] = [];
+    public volumes: DockerVolume[] = [];
 
     public constructor() {
         this.seedDefaultNetworks();
@@ -212,6 +231,185 @@ export class DockerStorage {
         return this.networks;
     }
 
+    public getVolume(name: string) {
+        return this.volumes.find((volume) => {
+            return volume.Name === name;
+        });
+    }
+
+    public getVolumeUsers(name: string): Container[] {
+        return this.containers.filter((container) => {
+            return container.Mounts.some((mount) => {
+                return mount.Type === "volume" && mount.Name === name;
+            });
+        });
+    }
+
+    public isAnonymousVolume(volume: DockerVolume): boolean {
+        return ANONYMOUS_LABEL in volume.Labels;
+    }
+
+    // Checks the same things as the local volume driver does before it creates a volume
+    public validateVolume(options: DockerService.CreateVolumeOptions): void {
+        const {
+            Name: name,
+            Driver: driver = "local",
+            DriverOpts: driverOpts
+        } = options;
+
+        if(driver !== "local") {
+            throw new HttpException(404, `create ${name}: error looking up volume plugin ${driver}: plugin "${driver}" not found`);
+        }
+
+        if(!name) {
+            return;
+        }
+
+        if(!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(name)) {
+            throw new HttpException(400, `create ${name}: "${name}" includes invalid characters for a local volume name, only "[a-zA-Z0-9][a-zA-Z0-9_.-]" are allowed. If you intended to pass a host directory, use absolute path`);
+        }
+
+        if(name.length < 2) {
+            throw new HttpException(400, `create ${name}: volume name is too short, names should be at least two alphanumeric characters`);
+        }
+
+        if(driverOpts && Object.keys(driverOpts).length > 0 && !driverOpts.device) {
+            throw new HttpException(400, `create ${name}: missing required option: "device"`);
+        }
+    }
+
+    // Like Docker, creating a volume that already exists returns the existing one untouched
+    public createVolume(options: DockerService.CreateVolumeOptions): DockerVolume {
+        this.validateVolume(options);
+
+        const {
+            Name: name,
+            Driver: driver = "local",
+            DriverOpts: driverOpts,
+            Labels: labels = {}
+        } = options;
+
+        const existing = name ? this.getVolume(name) : undefined;
+
+        if(existing) {
+            return existing;
+        }
+
+        const volumeName = name || generateId();
+
+        const volume: DockerVolume = {
+            Name: volumeName,
+            Driver: driver,
+            Mountpoint: `/var/lib/docker/volumes/${volumeName}/_data`,
+            CreatedAt: new Date(),
+            Scope: "local",
+            Labels: name
+                ? {...labels}
+                : {[ANONYMOUS_LABEL]: "", ...labels},
+            Options: driverOpts && Object.keys(driverOpts).length > 0
+                ? {...driverOpts}
+                : null
+        };
+
+        this.volumes.push(volume);
+
+        return volume;
+    }
+
+    public removeVolume(name: string): void {
+        this.volumes = this.volumes.filter((volume) => {
+            return volume.Name !== name;
+        });
+    }
+
+    public listVolumes(options: DockerService.ListVolumesOptions = {}): DockerVolume[] {
+        const filters = normalizeFilters(options.filters);
+
+        for(const key of Object.keys(filters)) {
+            if(!["name", "driver", "label", "dangling"].includes(key)) {
+                throw new HttpException(400, `invalid filter '${key}'`);
+            }
+        }
+
+        return this.volumes.filter((volume) => {
+            return this.matchVolume(volume, filters);
+        });
+    }
+
+    public pruneVolumes(options: DockerService.PruneVolumesOptions = {}): string[] {
+        const filters = normalizeFilters(options.filters);
+        const all = (filters.all || []).includes("true");
+
+        const deleted = this.volumes.filter((volume) => {
+            if(!all && !this.isAnonymousVolume(volume)) {
+                return false;
+            }
+
+            if(this.getVolumeUsers(volume.Name).length > 0) {
+                return false;
+            }
+
+            return this.matchVolume(volume, {label: filters.label || []});
+        });
+
+        for(const volume of deleted) {
+            this.removeVolume(volume.Name);
+        }
+
+        return deleted.map((volume) => volume.Name);
+    }
+
+    protected matchVolume(volume: DockerVolume, filters: Record<string, string[]>): boolean {
+        const {
+            name: names = [],
+            driver: drivers = [],
+            label: labels = [],
+            dangling = []
+        } = filters;
+
+        // Docker matches the name and driver filters as regular expressions
+        const matches = (pattern: string, value: string): boolean => {
+            try {
+                return new RegExp(pattern).test(value);
+            }
+            catch(_err) {
+                return value.includes(pattern);
+            }
+        };
+
+        if(names.length > 0 && !names.some((pattern) => matches(pattern, volume.Name))) {
+            return false;
+        }
+
+        if(drivers.length > 0 && !drivers.some((pattern) => matches(pattern, volume.Driver))) {
+            return false;
+        }
+
+        const hasLabels = labels.every((label) => {
+            const [key, value] = label.split("=");
+
+            if(!(key in volume.Labels)) {
+                return false;
+            }
+
+            return value === undefined || volume.Labels[key] === value;
+        });
+
+        if(!hasLabels) {
+            return false;
+        }
+
+        if(dangling.length > 0) {
+            const isDangling = this.getVolumeUsers(volume.Name).length === 0;
+
+            if(!dangling.some((value) => (value === "true" || value === "1") === isDangling)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     protected seedDefaultNetworks(): void {
         for(const name of ["bridge", "host", "none"]) {
             this.networks.push({
@@ -285,12 +483,32 @@ export class DockerStorage {
         this.images = [];
         this.fixtures = [];
         this.networks = [];
+        this.volumes = [];
 
         this.seedDefaultNetworks();
     }
 }
 
 export namespace DockerService {
+    export type CreateVolumeOptions = {
+        Name?: string;
+        Driver?: string;
+        DriverOpts?: {
+            [key: string]: string;
+        };
+        Labels?: {
+            [key: string]: string;
+        };
+    };
+
+    export type ListVolumesOptions = {
+        filters?: unknown;
+    };
+
+    export type PruneVolumesOptions = {
+        filters?: unknown;
+    };
+
     export type ListContainerOptions = {
         all?: boolean;
         filters?: {

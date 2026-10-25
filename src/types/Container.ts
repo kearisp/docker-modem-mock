@@ -1,6 +1,7 @@
 import {ContainerStatus} from "./ContainerStatus";
 import {EndpointSettings} from "./EndpointSettings";
 import {Port} from "./Port";
+import {ContainerMount, MountConfig} from "./Mount";
 
 
 export type PortBindings = {
@@ -28,6 +29,8 @@ export type Container = {
         ConsoleSize: [number, number];
         NetworkMode: string;
         PortBindings: PortBindings;
+        Binds: string[] | null;
+        Mounts: MountConfig[] | null;
     };
     Config: {
         Image: string;
@@ -37,7 +40,11 @@ export type Container = {
         Labels: {
             [key: string]: string;
         };
+        Volumes: {
+            [path: string]: {};
+        } | null;
     };
+    Mounts: ContainerMount[];
     NetworkSettings: {
         Networks: {
             [name: string]: EndpointSettings;

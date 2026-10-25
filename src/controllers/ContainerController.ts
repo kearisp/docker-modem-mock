@@ -16,6 +16,7 @@ import {generateId} from "../utils/generateId";
 import {Container, PortBindings} from "../types/Container";
 import {buildPorts, hostIps, parsePortKey} from "../utils/ports";
 import {ContainerStatus} from "../types/ContainerStatus";
+import {resolveMounts} from "../utils/mounts";
 
 
 @Controller("/containers")
@@ -152,9 +153,12 @@ export class ContainerController {
             Image: imageName,
             Labels = {},
             ExposedPorts = {},
+            Volumes: volumes = null,
             HostConfig: {
                 NetworkMode,
-                PortBindings = {}
+                PortBindings = {},
+                Binds = null,
+                Mounts = null
             } = {},
             NetworkingConfig: {
                 EndpointsConfig = {}
@@ -225,6 +229,18 @@ export class ContainerController {
             exposedPorts[key] = {};
         }
 
+        const imageVolumes = {
+            ...image.Config.Volumes || {},
+            ...volumes || {}
+        };
+
+        // Creates the volumes that don't exist yet, so it goes last: nothing is created if the request fails
+        const mounts = resolveMounts(this.storage, {
+            binds: Binds,
+            mounts: Mounts,
+            volumes: imageVolumes
+        });
+
         const container: Container = {
             Id: generateId(),
             Name: `${body.name}`,
@@ -239,8 +255,11 @@ export class ContainerController {
             HostConfig: {
                 ConsoleSize: [0, 0],
                 NetworkMode: resolvedNetworkMode,
-                PortBindings: portBindings
+                PortBindings: portBindings,
+                Binds,
+                Mounts
             },
+            Mounts: mounts,
             NetworkSettings: {
                 Networks: networks
             },
@@ -248,6 +267,7 @@ export class ContainerController {
             Config: {
                 Image: imageName,
                 ExposedPorts: exposedPorts,
+                Volumes: Object.keys(imageVolumes).length > 0 ? imageVolumes : null,
                 Labels: {
                     ...image.Config.Labels || {},
                     ...Labels
@@ -305,7 +325,8 @@ export class ContainerController {
             AppArmorProfile: "",
             ExecIDs: null,
             HostConfig: {
-                Binds: null,
+                Binds: container.HostConfig.Binds,
+                Mounts: container.HostConfig.Mounts || undefined,
                 ContainerIDFile: "",
                 LogConfig: {
                     Type: "json-file",
@@ -385,7 +406,7 @@ export class ContainerController {
                 Data: null,
                 Name: "overlayfs"
             },
-            Mounts: [],
+            Mounts: container.Mounts,
             Config: {
                 Hostname: "36a07d831a95",
                 Domainname: "",
@@ -406,7 +427,7 @@ export class ContainerController {
                 ],
                 Image: "oven/bun:alpine",
                 ExposedPorts: container.Config.ExposedPorts,
-                Volumes: null,
+                Volumes: container.Config.Volumes,
                 WorkingDir: "/home/bun/app",
                 Entrypoint: [
                     "/usr/local/bin/docker-entrypoint.sh"
@@ -547,9 +568,24 @@ export class ContainerController {
     }
 
     @Delete(":id")
-    public remove(@Param("id") id: string) {
+    public remove(@Param("id") id: string, @Query() query: {v?: boolean | string} = {}) {
+        const removed = this.storage.getContainer(id);
+
         this.storage.containers = this.storage.containers.filter((container) => {
             return container.Id !== id;
         });
+
+        if(!removed || (query?.v !== true && query?.v !== "true" && query?.v !== "1")) {
+            return;
+        }
+
+        // Only anonymous volumes are removed along with the container, and only if nobody else uses them
+        for(const mount of removed.Mounts) {
+            const volume = mount.Name ? this.storage.getVolume(mount.Name) : undefined;
+
+            if(volume && this.storage.isAnonymousVolume(volume) && this.storage.getVolumeUsers(volume.Name).length === 0) {
+                this.storage.removeVolume(volume.Name);
+            }
+        }
     }
 }

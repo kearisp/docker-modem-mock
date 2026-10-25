@@ -14,6 +14,7 @@ import {ContainerController} from "../controllers/ContainerController";
 import {ImageController} from "../controllers/ImageController";
 import {BuildController} from "../controllers/BuildController";
 import {NetworkController} from "../controllers/NetworkController";
+import {VolumeController} from "../controllers/VolumeController";
 import {ResponseException} from "../exceptions/ResponseException";
 
 
@@ -37,7 +38,8 @@ export class ModemMock extends Modem {
             new ContainerController(this.storage),
             new ImageController(this.storage),
             new BuildController(this.storage),
-            new NetworkController(this.storage)
+            new NetworkController(this.storage),
+            new VolumeController(this.storage)
         ];
 
         for(const controller of controllers) {

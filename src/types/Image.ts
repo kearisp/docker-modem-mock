@@ -13,5 +13,8 @@ export type Image = {
         Labels: {
             [key: string]: string;
         };
+        Volumes?: {
+            [path: string]: {};
+        } | null;
     };
 };

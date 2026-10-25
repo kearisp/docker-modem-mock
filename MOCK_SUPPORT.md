@@ -4,30 +4,30 @@ This document lists all Docker API methods and parameters that can be mocked usi
 
 ## Containers
 
-| Method                   | Endpoint                        | Supported Parameters                                                                                                                       | Support Level |
-|:-------------------------|:--------------------------------|:-------------------------------------------------------------------------------------------------------------------------------------------|:-------------:|
-| **List Containers**      | `GET /containers/json`          | `all`, `filters` (name, status, label); `Ports` in response                                                                                |    🟢 85%     |
-| **Create Container**     | `POST /containers/create`       | `Image`, `Labels`, `name` (query), `HostConfig.NetworkMode`, `HostConfig.PortBindings`, `ExposedPorts`, `NetworkingConfig.EndpointsConfig` |    🟡 75%     |
-| **Inspect Container**    | `GET /containers/{id}/json`     | `id`                                                                                                                                       |    🟢 95%     |
-| **Start Container**      | `POST /containers/{id}/start`   | `id`; host port conflict check and auto-allocation                                                                                         |    🟢 100%    |
-| **Stop Container**       | `POST /containers/{id}/stop`    | `id`, `t`                                                                                                                                  |    🟢 100%    |
-| **Restart Container**    | `POST /containers/{id}/restart` | `id`, `t`                                                                                                                                  |    🟢 100%    |
-| **Rename Container**     | `POST /containers/{id}/rename`  | `id`, `name` (query)                                                                                                                       |    🟢 100%    |
-| **Resize Container TTY** | `POST /containers/{id}/resize`  | `id`, `h`, `w`                                                                                                                             |    🟢 100%    |
-| **Kill Container**       | `POST /containers/{id}/kill`    | `id`, `signal`                                                                                                                             |    🟢 100%    |
-| **Pause Container**      | `POST /containers/{id}/pause`   | `id`                                                                                                                                       |    🟢 100%    |
-| **Unpause Container**    | `POST /containers/{id}/unpause` | `id`                                                                                                                                       |    🟢 100%    |
-| **Remove Container**     | `DELETE /containers/{id}`       | `id`, `v`, `force`, `link`                                                                                                                 |    🟡 70%     |
-| **List processes**       | `GET /containers/{id}/top`      | -                                                                                                                                          |     🔴 0%     |
-| **Get container logs**   | `GET /containers/{id}/logs`     | -                                                                                                                                          |     🔴 0%     |
-| **Get changes on FS**    | `GET /containers/{id}/changes`  | -                                                                                                                                          |     🔴 0%     |
-| **Export container**     | `GET /containers/{id}/export`   | -                                                                                                                                          |     🔴 0%     |
-| **Get container stats**  | `GET /containers/{id}/stats`    | -                                                                                                                                          |     🔴 0%     |
-| **Update container**     | `POST /containers/{id}/update`  | -                                                                                                                                          |     🔴 0%     |
-| **Wait container**       | `POST /containers/{id}/wait`    | -                                                                                                                                          |     🔴 0%     |
-| **Archive container**    | `GET /containers/{id}/archive`  | -                                                                                                                                          |     🔴 0%     |
-| **Extract to container** | `PUT /containers/{id}/archive`  | -                                                                                                                                          |     🔴 0%     |
-| **Prune containers**     | `POST /containers/prune`        | -                                                                                                                                          |     🔴 0%     |
+| Method                   | Endpoint                        | Supported Parameters                                                                                                                                                                           | Support Level |
+|:-------------------------|:--------------------------------|:-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|:-------------:|
+| **List Containers**      | `GET /containers/json`          | `all`, `filters` (name, status, label); `Ports` in response                                                                                                                                    |    🟢 85%     |
+| **Create Container**     | `POST /containers/create`       | `Image`, `Labels`, `name` (query), `HostConfig.NetworkMode`, `HostConfig.PortBindings`, `ExposedPorts`, `NetworkingConfig.EndpointsConfig`, `HostConfig.Binds`, `HostConfig.Mounts`, `Volumes` |    🟡 80%     |
+| **Inspect Container**    | `GET /containers/{id}/json`     | `id`                                                                                                                                                                                           |    🟢 95%     |
+| **Start Container**      | `POST /containers/{id}/start`   | `id`; host port conflict check and auto-allocation                                                                                                                                             |    🟢 100%    |
+| **Stop Container**       | `POST /containers/{id}/stop`    | `id`, `t`                                                                                                                                                                                      |    🟢 100%    |
+| **Restart Container**    | `POST /containers/{id}/restart` | `id`, `t`                                                                                                                                                                                      |    🟢 100%    |
+| **Rename Container**     | `POST /containers/{id}/rename`  | `id`, `name` (query)                                                                                                                                                                           |    🟢 100%    |
+| **Resize Container TTY** | `POST /containers/{id}/resize`  | `id`, `h`, `w`                                                                                                                                                                                 |    🟢 100%    |
+| **Kill Container**       | `POST /containers/{id}/kill`    | `id`, `signal`                                                                                                                                                                                 |    🟢 100%    |
+| **Pause Container**      | `POST /containers/{id}/pause`   | `id`                                                                                                                                                                                           |    🟢 100%    |
+| **Unpause Container**    | `POST /containers/{id}/unpause` | `id`                                                                                                                                                                                           |    🟢 100%    |
+| **Remove Container**     | `DELETE /containers/{id}`       | `id`, `v` (removes anonymous volumes), `force`, `link`                                                                                                                                         |    🟡 70%     |
+| **List processes**       | `GET /containers/{id}/top`      | -                                                                                                                                                                                              |     🔴 0%     |
+| **Get container logs**   | `GET /containers/{id}/logs`     | -                                                                                                                                                                                              |     🔴 0%     |
+| **Get changes on FS**    | `GET /containers/{id}/changes`  | -                                                                                                                                                                                              |     🔴 0%     |
+| **Export container**     | `GET /containers/{id}/export`   | -                                                                                                                                                                                              |     🔴 0%     |
+| **Get container stats**  | `GET /containers/{id}/stats`    | -                                                                                                                                                                                              |     🔴 0%     |
+| **Update container**     | `POST /containers/{id}/update`  | -                                                                                                                                                                                              |     🔴 0%     |
+| **Wait container**       | `POST /containers/{id}/wait`    | -                                                                                                                                                                                              |     🔴 0%     |
+| **Archive container**    | `GET /containers/{id}/archive`  | -                                                                                                                                                                                              |     🔴 0%     |
+| **Extract to container** | `PUT /containers/{id}/archive`  | -                                                                                                                                                                                              |     🔴 0%     |
+| **Prune containers**     | `POST /containers/prune`        | -                                                                                                                                                                                              |     🔴 0%     |
 
 ## Images
 
@@ -61,13 +61,19 @@ This document lists all Docker API methods and parameters that can be mocked usi
 
 ## Volumes
 
-| Method            | Endpoint                  | Supported Parameters | Support Level |
-|:------------------|:--------------------------|:---------------------|:-------------:|
-| **List volumes**  | `GET /volumes`            | -                    |     🔴 0%     |
-| **Inspect volume**| `GET /volumes/{name}`     | -                    |     🔴 0%     |
-| **Remove volume** | `DELETE /volumes/{name}`  | -                    |     🔴 0%     |
-| **Create volume** | `POST /volumes/create`    | -                    |     🔴 0%     |
-| **Prune volumes** | `POST /volumes/prune`     | -                    |     🔴 0%     |
+| Method            | Endpoint                  | Supported Parameters                                          | Support Level |
+|:------------------|:--------------------------|:--------------------------------------------------------------|:-------------:|
+| **List volumes**  | `GET /volumes`            | `filters` (name, driver, label, dangling)                     |    🟢 90%     |
+| **Inspect volume**| `GET /volumes/{name}`     | `name`                                                        |    🟢 95%     |
+| **Remove volume** | `DELETE /volumes/{name}`  | `name`, `force`; `409` while a container uses the volume      |    🟢 90%     |
+| **Create volume** | `POST /volumes/create`    | `Name`, `Driver` (`local` only), `DriverOpts`, `Labels`       |    🟡 75%     |
+| **Prune volumes** | `POST /volumes/prune`     | `filters` (label, all)                                        |    🟢 85%     |
+
+### Volumes in containers
+
+- `HostConfig.Binds`, `HostConfig.Mounts` (`bind`, `volume`, `tmpfs`) and `Volumes` are validated on **create** with Docker's error messages and shown in `Mounts` of the inspect response.
+- A named volume that doesn't exist yet is created together with the container (`Mounts[].VolumeOptions.Labels` and `DriverConfig` are used only for a new volume). A volume without a source is anonymous and is removed by `DELETE /containers/{id}?v=true`.
+- Only absolute paths are treated as host paths (Windows paths are not supported yet).
 
 ## Exec
 
