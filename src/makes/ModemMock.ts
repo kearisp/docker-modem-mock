@@ -14,6 +14,14 @@ import {ContainerController} from "../controllers/ContainerController";
 import {ImageController} from "../controllers/ImageController";
 import {BuildController} from "../controllers/BuildController";
 import {NetworkController} from "../controllers/NetworkController";
+import {VolumeController} from "../controllers/VolumeController";
+import {ExecController} from "../controllers/ExecController";
+import {ContainersControl} from "../types/ContainersControl";
+import {ExecControl} from "../types/ExecControl";
+import {createAbortError} from "../utils/createAbortError";
+import {ContainerLogs} from "./ContainerLogs";
+import {ContainerManager} from "./ContainerManager";
+import {ExecManager} from "./ExecManager";
 import {ResponseException} from "../exceptions/ResponseException";
 
 
@@ -25,19 +33,27 @@ export class ModemMock extends Modem {
     protected readonly mockRouter: Router;
     protected readonly storage: DockerStorage;
     protected readonly version!: string;
+    protected readonly execManager: ExecManager;
+    protected readonly containerLogs: ContainerLogs;
+    protected readonly containerManager: ContainerManager;
 
     public constructor({mockFixtures, ...rest}: Options) {
         super(rest);
 
         this.mockRouter = new Router();
         this.storage = new DockerStorage();
+        this.execManager = new ExecManager(this.storage);
+        this.containerLogs = new ContainerLogs();
+        this.containerManager = new ContainerManager(this.storage, this.execManager, this.containerLogs);
 
         const controllers = [
             new SessionController(),
-            new ContainerController(this.storage),
+            new ContainerController(this.storage, this.containerManager, this.containerLogs, this.execManager),
+            new ExecController(this.execManager),
             new ImageController(this.storage),
             new BuildController(this.storage),
-            new NetworkController(this.storage)
+            new NetworkController(this.storage),
+            new VolumeController(this.storage)
         ];
 
         for(const controller of controllers) {
@@ -49,12 +65,21 @@ export class ModemMock extends Modem {
         }
     }
 
+    public get exec(): ExecControl {
+        return this.execManager;
+    }
+
+    public get containers(): ContainersControl {
+        return this.containerManager;
+    }
+
     public dial(options: DialOptions, callback?: RequestCallback): void {
         const {
             method,
             statusCodes = {},
             options: body,
-            file
+            file,
+            abortSignal
         } = options;
 
         if(this.version) {
@@ -71,10 +96,15 @@ export class ModemMock extends Modem {
             }
 
             try {
+                if(abortSignal?.aborted) {
+                    throw createAbortError();
+                }
+
                 const res = await this.mockRouter.exec(
                     method as HttpMethod,
                     options.path,
-                    body
+                    body,
+                    {abortSignal}
                 );
 
                 if(statusCodes[res.statusCode] !== true) {
@@ -106,5 +136,8 @@ export class ModemMock extends Modem {
 
     public reset(): void {
         this.storage.reset();
+        this.execManager.reset();
+        this.containerLogs.reset();
+        this.containerManager.reset();
     }
 }

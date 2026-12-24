@@ -14,6 +14,8 @@ A mock implementation of `docker-modem` for testing purposes. This package allow
 
 - **Image Management**: Pulling, building, listing, inspecting, and deleting images.
 - **Container Lifecycle**: Creating, starting, stopping, listing, and inspecting containers.
+- **Volume Management**: Creating, listing, inspecting, pruning, and removing volumes, including `Binds` and `Mounts` of containers.
+- **Exec, Wait and Logs**: Set the output and exit codes of commands and containers, and check what was executed.
 - **Fixture-based Responses**: Use pre-recorded or custom fixtures to simulate Docker API responses for complex operations like `pull` and `build`.
 - **Dockerode Integration**: Seamlessly works with `dockerode` by replacing its underlying modem.
 - **Mock Support**: Detailed list of supported Docker API methods can be found in [MOCK_SUPPORT.md](https://github.com/kearisp/docker-modem-mock/blob/master/MOCK_SUPPORT.md).
@@ -74,6 +76,55 @@ console.log(inspect.State.Status); // "running"
 await container.stop();
 ```
 
+### Executing Commands
+
+Every container has its own replies, which can also be bound to a command: the executable, the beginning of `Cmd`, or a pattern for the whole `Cmd`. Each command takes the next reply, and the last one repeats.
+
+```typescript
+modem.exec.for("mongo", "mongosh").reply({stdout: "shop\nblog\n"});
+modem.exec.for("mongo", ["mongodump", "--db", "shop"]).reply({stdout: "dump"}, {stderr: "denied", exitCode: 1});
+modem.exec.for("mongo", /SHOW DATABASES/).reply(({params}) => ({stdout: params.Cmd?.join(" ")}));
+modem.exec.for("mongo").reply({exitCode: 127}); // any other command
+
+// ...run the code under test
+
+const [call] = modem.exec.for("mongo", "mongosh").calls;
+
+call.params; // options of container.exec()
+call.start; // options of exec.start()
+call.stdin.toString();
+call.resizes; // [{h, w}]
+```
+
+When a container stops, its running commands are interrupted with the exit code `137`, and its remaining replies are dropped. If the code under test restarts the container, set the replies in `onStart`:
+
+```typescript
+modem.containers.onStart("mongo", () => {
+    modem.exec.for("mongo").reply({stdout: "ready"});
+});
+```
+
+### Containers That Exit
+
+```typescript
+modem.containers.onStart(/-migration$/, ({params}) => {
+    // Do what the container would do
+
+    return {stderr: "No space left on device", exitCode: 1};
+});
+
+await container.start();
+await container.wait(); // {StatusCode: 1}
+await container.logs({stdout: true, stderr: true}); // Buffer
+```
+
+A container without `exitCode` keeps running. The test can control it:
+
+```typescript
+modem.containers.log("app", {stdout: "ready\n"});
+modem.containers.exit("app", 1);
+```
+
 ## Fixtures Structure
 
 The mock relies on a specific directory structure for fixtures:
@@ -124,7 +175,14 @@ Inherits from `Modem`.
 - `constructor(options: Options)`
   - `mockFixtures`: Optional `Fixtures` instance to load initial data.
 - `registerFixtures(fixtures: Fixtures)`: Registers additional fixtures.
-- `reset()`: Resets the internal state (containers and images).
+- `exec.for(containerName: string, command?: string | string[] | RegExp)`: Replies and calls of the commands in a container.
+  - `reply(...replies)`: Replaces the replies. A reply is `{stdout, stderr, exitCode, waitStdin}` or a function that returns it.
+  - `calls`: The recorded commands.
+- `exec.calls`: The commands of all containers.
+- `containers.onStart(name: string | RegExp, run)`: Sets what a container does on every start: `{stdout, stderr, exitCode}` or a function that returns it.
+- `containers.log(nameOrId, {stdout, stderr})`: Adds output to the logs of a container.
+- `containers.exit(nameOrId, exitCode = 0)`: Makes a running container exit.
+- `reset()`: Resets the whole state: Docker objects, fixtures, replies, recorded calls, `onStart` handlers and logs. Open streams end, pending `wait` requests are rejected.
 
 ### `Fixtures`
 
