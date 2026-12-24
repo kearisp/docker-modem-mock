@@ -8,7 +8,7 @@ This document lists all Docker API methods and parameters that can be mocked usi
 |:-------------------------|:--------------------------------|:-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|:-------------:|
 | **List Containers**      | `GET /containers/json`          | `all`, `filters` (name, status, label); `Ports` in response                                                                                                                                    |    🟢 85%     |
 | **Create Container**     | `POST /containers/create`       | `Image`, `Labels`, `name` (query), `HostConfig.NetworkMode`, `HostConfig.PortBindings`, `ExposedPorts`, `NetworkingConfig.EndpointsConfig`, `HostConfig.Binds`, `HostConfig.Mounts`, `Volumes` |    🟡 80%     |
-| **Inspect Container**    | `GET /containers/{id}/json`     | `id`                                                                                                                                                                                           |    🟢 95%     |
+| **Inspect Container**    | `GET /containers/{id}/json`     | `id`; `State.ExitCode`, `ExecIDs`, `Config.Tty` | 🟢 95% |
 | **Start Container**      | `POST /containers/{id}/start`   | `id`; host port conflict check and auto-allocation                                                                                                                                             |    🟢 100%    |
 | **Stop Container**       | `POST /containers/{id}/stop`    | `id`, `t`                                                                                                                                                                                      |    🟢 100%    |
 | **Restart Container**    | `POST /containers/{id}/restart` | `id`, `t`                                                                                                                                                                                      |    🟢 100%    |
@@ -19,15 +19,22 @@ This document lists all Docker API methods and parameters that can be mocked usi
 | **Unpause Container**    | `POST /containers/{id}/unpause` | `id`                                                                                                                                                                                           |    🟢 100%    |
 | **Remove Container**     | `DELETE /containers/{id}`       | `id`, `v` (removes anonymous volumes), `force`, `link`                                                                                                                                         |    🟡 70%     |
 | **List processes**       | `GET /containers/{id}/top`      | -                                                                                                                                                                                              |     🔴 0%     |
-| **Get container logs**   | `GET /containers/{id}/logs`     | -                                                                                                                                                                                              |     🔴 0%     |
+| **Get container logs**   | `GET /containers/{id}/logs`     | `follow`, `stdout`, `stderr`, `since`, `until`, `timestamps`, `tail` | 🟢 90% |
 | **Get changes on FS**    | `GET /containers/{id}/changes`  | -                                                                                                                                                                                              |     🔴 0%     |
 | **Export container**     | `GET /containers/{id}/export`   | -                                                                                                                                                                                              |     🔴 0%     |
 | **Get container stats**  | `GET /containers/{id}/stats`    | -                                                                                                                                                                                              |     🔴 0%     |
 | **Update container**     | `POST /containers/{id}/update`  | -                                                                                                                                                                                              |     🔴 0%     |
-| **Wait container**       | `POST /containers/{id}/wait`    | -                                                                                                                                                                                              |     🔴 0%     |
+| **Wait container**       | `POST /containers/{id}/wait`    | `condition` (not-running, next-exit, removed) | 🟢 100% |
 | **Archive container**    | `GET /containers/{id}/archive`  | -                                                                                                                                                                                              |     🔴 0%     |
 | **Extract to container** | `PUT /containers/{id}/archive`  | -                                                                                                                                                                                              |     🔴 0%     |
 | **Prune containers**     | `POST /containers/prune`        | -                                                                                                                                                                                              |     🔴 0%     |
+
+### Container runs
+
+- A started container keeps running, unless the test sets an exit code with `modem.containers.onStart()` or calls `modem.containers.exit()`.
+- State transitions, including the errors for a wrong state, match Docker 29. Among others, stopping a container that is not running fails with `304`, and removing a running one without `force` with `409`.
+- `State.ExitCode` is `0` after stop and `137` after kill. Kill with `SIGTERM` or `SIGINT` exits with `0` or `130`, other signals leave the container running.
+- Logs are framed with Docker's 8-byte headers, unless the container was created with `Tty: true`.
 
 ## Images
 
@@ -79,10 +86,15 @@ This document lists all Docker API methods and parameters that can be mocked usi
 
 | Method            | Endpoint                      | Supported Parameters | Support Level |
 |:------------------|:------------------------------|:---------------------|:-------------:|
-| **Exec create**   | `POST /containers/{id}/exec`  | -                    |     🔴 0%     |
-| **Exec start**    | `POST /exec/{id}/start`       | -                    |     🔴 0%     |
-| **Exec inspect**  | `GET /exec/{id}/json`         | -                    |     🔴 0%     |
-| **Exec resize**   | `POST /exec/{id}/resize`      | -                    |     🔴 0%     |
+| **Exec create**   | `POST /containers/{id}/exec`  | `Cmd`, `AttachStdin`, `AttachStdout`, `AttachStderr`, `Tty`; the rest is only recorded | 🟢 80% |
+| **Exec start**    | `POST /exec/{id}/start`       | `Detach`, `hijack`, `stdin`; the output is set by the test | 🟢 90% |
+| **Exec inspect**  | `GET /exec/{id}/json`         | `id` | 🟢 90% |
+| **Exec resize**   | `POST /exec/{id}/resize`      | `h`, `w` (recorded) | 🟢 100% |
+
+- Replies are set with `modem.exec.for(container, command).reply()`. Without them a command has no output and exits with `0`.
+- The output is framed with Docker's 8-byte headers, unless the command was created with `Tty: true`.
+- A command waits until stdin is closed only if it was created with `AttachStdin: true` and started with `stdin: true`. `waitStdin` of a reply overrides that.
+- When the container stops, its running commands end with `137` and its remaining replies are dropped. When it is renamed, its replies and calls move to the new name.
 
 ## Sessions
 

@@ -6,23 +6,39 @@ import {
     Param,
     Body,
     Query,
+    Req,
     Res,
     ContainerPipe
 } from "../http";
-import {Response} from "../router";
+import {Request, Response} from "../router";
 import {HttpException} from "../exceptions/HttpException";
+import {ContainerLogs} from "../makes/ContainerLogs";
+import {ContainerManager} from "../makes/ContainerManager";
 import {DockerService, DockerStorage} from "../makes/DockerStorage";
+import {ExecManager} from "../makes/ExecManager";
 import {generateId} from "../utils/generateId";
 import {Container, PortBindings} from "../types/Container";
 import {buildPorts, hostIps, parsePortKey} from "../utils/ports";
 import {ContainerStatus} from "../types/ContainerStatus";
+import {isTrue} from "../utils/isTrue";
 import {resolveMounts} from "../utils/mounts";
+import {parseSignal} from "../utils/parseSignal";
 
+
+// Any other signal leaves the container running: the main process of a container ignores what it doesn't handle
+const SIGNAL_EXIT_CODES: {[signal: string]: number | undefined} = {
+    SIGKILL: 137,
+    SIGTERM: 0,
+    SIGINT: 130
+};
 
 @Controller("/containers")
 export class ContainerController {
     public constructor(
-        protected readonly storage: DockerStorage
+        protected readonly storage: DockerStorage,
+        protected readonly containers: ContainerManager,
+        protected readonly containerLogs: ContainerLogs,
+        protected readonly exec: ExecManager
     ) {}
 
     protected getStatus(container: Container): string {
@@ -152,6 +168,7 @@ export class ContainerController {
         const {
             Image: imageName,
             Labels = {},
+            Tty = false,
             ExposedPorts = {},
             Volumes: volumes = null,
             HostConfig: {
@@ -250,7 +267,8 @@ export class ContainerController {
                 Paused: false,
                 Dead: false,
                 Status: ContainerStatus.CREATED,
-                Error: ""
+                Error: "",
+                ExitCode: 0
             },
             HostConfig: {
                 ConsoleSize: [0, 0],
@@ -266,6 +284,7 @@ export class ContainerController {
             Ports: buildPorts(Object.keys(exposedPorts), portBindings),
             Config: {
                 Image: imageName,
+                Tty,
                 ExposedPorts: exposedPorts,
                 Volumes: Object.keys(imageVolumes).length > 0 ? imageVolumes : null,
                 Labels: {
@@ -273,7 +292,8 @@ export class ContainerController {
                     ...Labels
                 }
             },
-            Created: new Date()
+            Created: new Date(),
+            Params: {...body}
         };
 
         this.storage.addContainer(container);
@@ -307,7 +327,7 @@ export class ContainerController {
                 OOMKilled: false,
                 Dead: false,
                 Pid: 0,
-                ExitCode: 0,
+                ExitCode: container.State.ExitCode,
                 Error: "",
                 StartedAt: container.State.StartedAt ? container.State.StartedAt.toISOString() : "0001-01-01T00:00:00Z",
                 FinishedAt: container.State.FinishedAt ? container.State.FinishedAt.toISOString() : "0001-01-01T00:00:00Z"
@@ -323,7 +343,7 @@ export class ContainerController {
             MountLabel: "",
             ProcessLabel: "",
             AppArmorProfile: "",
-            ExecIDs: null,
+            ExecIDs: this.exec.getRunningIds(container),
             HostConfig: {
                 Binds: container.HostConfig.Binds,
                 Mounts: container.HostConfig.Mounts || undefined,
@@ -414,7 +434,7 @@ export class ContainerController {
                 AttachStdin: false,
                 AttachStdout: false,
                 AttachStderr: false,
-                Tty: false,
+                Tty: container.Config.Tty,
                 OpenStdin: false,
                 StdinOnce: false,
                 Env: [
@@ -489,30 +509,35 @@ export class ContainerController {
     }
 
     @Post(":id/start")
-    public start(@Param("id", ContainerPipe) container: Container, @Res() res: Response) {
+    public async start(
+        @Param("id", ContainerPipe)
+        container: Container,
+        @Res() res: Response
+    ): Promise<void> {
+        if(container.State.Paused) {
+            throw new HttpException(409, "cannot start a paused container, try unpause instead");
+        }
+
         if(container.State.Running) {
             throw new HttpException(304, "container already started");
         }
 
-        if(container.State.Paused) {
-            throw new HttpException(304, "cannot start a paused container, try unpause instead");
-        }
-
         this.bindPorts(container);
 
-        container.State.Running = true;
-        container.State.Status = ContainerStatus.RUNNING;
-        container.State.StartedAt = new Date();
+        await this.containers.start(container);
 
         res.status(204);
     }
 
     @Post(":id/stop")
-    public stop(@Param("id", ContainerPipe) container: Container) {
-        container.State.Running = false;
-        container.State.Paused = false;
-        container.State.Status = ContainerStatus.EXITED;
-        container.State.FinishedAt = new Date();
+    public stop(@Param("id", ContainerPipe) container: Container, @Res() res: Response) {
+        if(!container.State.Running) {
+            throw new HttpException(304, "container already stopped");
+        }
+
+        this.containers.finish(container, 0);
+
+        res.status(204);
     }
 
     @Post(":id/resize")
@@ -524,24 +549,77 @@ export class ContainerController {
     }
 
     @Post(":id/kill")
-    public kill(@Param("id", ContainerPipe) container: Container, @Res() res: Response) {
-        if(!container.State.Running) {
-            throw new HttpException(409, "Container is not running");
+    public kill(
+        @Param("id", ContainerPipe) container: Container,
+        @Query() query: {signal?: string | number},
+        @Res() res: Response
+    ) {
+        const signal = parseSignal(query?.signal || "SIGKILL");
+
+        if(!signal) {
+            throw new HttpException(400, `cannot kill container: ${container.Id}: invalid signal: ${query.signal}`);
         }
 
-        container.State.Running = false;
-        container.State.Status = ContainerStatus.EXITED;
+        if(!container.State.Running) {
+            throw new HttpException(
+                409,
+                `cannot kill container: ${container.Id}: container ${container.Id} is not running`
+            );
+        }
+
+        const exitCode = SIGNAL_EXIT_CODES[signal];
+
+        if(exitCode !== undefined) {
+            this.containers.finish(container, exitCode);
+        }
 
         res.status(204);
     }
 
     @Post(":id/restart")
-    public restart(@Param("id", ContainerPipe) _container: Container, @Res() res: Response) {
+    public async restart(@Param("id", ContainerPipe) container: Container, @Res() res: Response): Promise<void> {
+        this.containers.finish(container, 0);
+        this.bindPorts(container);
+
+        await this.containers.start(container);
+
         res.status(204);
+    }
+
+    @Post(":id/wait")
+    public async wait(
+        @Param("id", ContainerPipe) container: Container,
+        @Query() query: {condition?: string},
+        @Req() req: Request
+    ) {
+        return {
+            StatusCode: await this.containers.wait(container, query?.condition || undefined, req.options.abortSignal)
+        };
+    }
+
+    @Get(":id/logs")
+    public logs(
+        @Param("id", ContainerPipe) container: Container,
+        @Query() query: ContainerLogs.Options,
+        @Req() req: Request
+    ) {
+        return this.containerLogs.read(container, query, req.options.abortSignal);
+    }
+
+    @Post(":id/exec")
+    public createExec(@Param("id", ContainerPipe) container: Container, @Body() body: any, @Res() res: Response) {
+        const id = this.exec.create(container, body);
+
+        res.status(201);
+
+        return {
+            Id: id
+        };
     }
 
     @Post(":id/rename")
     public rename(@Param("id", ContainerPipe) container: Container, @Query() query: {name: string}, @Res() res: Response) {
+        this.exec.renameContainer(container, query.name);
         container.Name = query.name;
 
         res.status(204);
@@ -549,6 +627,14 @@ export class ContainerController {
 
     @Post(":id/pause")
     public pause(@Param("id", ContainerPipe) container: Container, @Res() res: Response) {
+        if(!container.State.Running) {
+            throw new HttpException(409, `container ${container.Id} is not running`);
+        }
+
+        if(container.State.Paused) {
+            throw new HttpException(409, `container ${container.Id} is already paused`);
+        }
+
         container.State.Status = ContainerStatus.PAUSED;
         container.State.Paused = true;
 
@@ -558,7 +644,7 @@ export class ContainerController {
     @Post(":id/unpause")
     public unpause(@Param("id", ContainerPipe) container: Container, @Res() res: Response) {
         if(!container.State.Paused) {
-            throw new HttpException(304, `Container ${container.Id} is not paused`);
+            throw new HttpException(500, `Container ${container.Id} is not paused`);
         }
 
         container.State.Status = ContainerStatus.RUNNING;
@@ -568,19 +654,27 @@ export class ContainerController {
     }
 
     @Delete(":id")
-    public remove(@Param("id") id: string, @Query() query: {v?: boolean | string} = {}) {
-        const removed = this.storage.getContainer(id);
+    public remove(@Param("id", ContainerPipe) container: Container, @Query() query: {v?: boolean | string; force?: boolean | string} = {}) {
+        if(container.State.Running && !isTrue(query?.force)) {
+            throw new HttpException(409, `cannot remove container "${container.Name}": ` + (
+                container.State.Paused
+                    ? "container is paused and must be unpaused first"
+                    : "container is running: stop the container before removing or force remove"
+            ));
+        }
 
-        this.storage.containers = this.storage.containers.filter((container) => {
-            return container.Id !== id;
+        this.storage.containers = this.storage.containers.filter((other) => {
+            return other !== container;
         });
 
-        if(!removed || (query?.v !== true && query?.v !== "true" && query?.v !== "1")) {
+        this.containers.remove(container);
+
+        if(!isTrue(query?.v)) {
             return;
         }
 
         // Only anonymous volumes are removed along with the container, and only if nobody else uses them
-        for(const mount of removed.Mounts) {
+        for(const mount of container.Mounts) {
             const volume = mount.Name ? this.storage.getVolume(mount.Name) : undefined;
 
             if(volume && this.storage.isAnonymousVolume(volume) && this.storage.getVolumeUsers(volume.Name).length === 0) {

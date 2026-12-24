@@ -1,6 +1,7 @@
 import {ContainerStatus} from "./ContainerStatus";
 import {EndpointSettings} from "./EndpointSettings";
 import {Port} from "./Port";
+import {ContainerParams} from "./ContainerParams";
 import {ContainerMount, MountConfig} from "./Mount";
 
 
@@ -23,6 +24,7 @@ export type Container = {
         StartedAt?: Date;
         FinishedAt?: Date;
         Error: string;
+        ExitCode: number;
     };
     Ports: Port[];
     HostConfig: {
@@ -34,6 +36,7 @@ export type Container = {
     };
     Config: {
         Image: string;
+        Tty: boolean;
         ExposedPorts: {
             [port: string]: {};
         };
@@ -51,4 +54,5 @@ export type Container = {
         };
     };
     Created: Date;
+    Params: ContainerParams;
 };
