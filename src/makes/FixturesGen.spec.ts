@@ -1,5 +1,5 @@
 import {describe, it, expect} from "@jest/globals";
-import {FileSystemDriver} from "@wocker/core";
+import {FileSystemDriver} from "@wocker/helpers";
 import {vol} from "memfs";
 import {FixturesGen} from "./FixturesGen";
 

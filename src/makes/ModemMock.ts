@@ -10,6 +10,7 @@ import {Fixtures} from "./Fixtures";
 import {registerController} from "../http";
 import {HttpMethod} from "../types/HttpMethod";
 import {SessionController} from "../controllers/SessionController";
+import {SystemController} from "../controllers/SystemController";
 import {ContainerController} from "../controllers/ContainerController";
 import {ImageController} from "../controllers/ImageController";
 import {BuildController} from "../controllers/BuildController";
@@ -18,10 +19,12 @@ import {VolumeController} from "../controllers/VolumeController";
 import {ExecController} from "../controllers/ExecController";
 import {ContainersControl} from "../types/ContainersControl";
 import {ExecControl} from "../types/ExecControl";
+import {ImagesControl} from "../types/ImagesControl";
 import {createAbortError} from "../utils/createAbortError";
 import {ContainerLogs} from "./ContainerLogs";
 import {ContainerManager} from "./ContainerManager";
 import {ExecManager} from "./ExecManager";
+import {ImageManager} from "./ImageManager";
 import {ResponseException} from "../exceptions/ResponseException";
 
 
@@ -36,8 +39,9 @@ export class ModemMock extends Modem {
     protected readonly execManager: ExecManager;
     protected readonly containerLogs: ContainerLogs;
     protected readonly containerManager: ContainerManager;
+    protected readonly imageManager: ImageManager;
 
-    public constructor({mockFixtures, ...rest}: Options) {
+    public constructor({mockFixtures, ...rest}: Options = {}) {
         super(rest);
 
         this.mockRouter = new Router();
@@ -45,8 +49,10 @@ export class ModemMock extends Modem {
         this.execManager = new ExecManager(this.storage);
         this.containerLogs = new ContainerLogs();
         this.containerManager = new ContainerManager(this.storage, this.execManager, this.containerLogs);
+        this.imageManager = new ImageManager(this.storage);
 
         const controllers = [
+            new SystemController(this.storage),
             new SessionController(),
             new ContainerController(this.storage, this.containerManager, this.containerLogs, this.execManager),
             new ExecController(this.execManager),
@@ -67,6 +73,10 @@ export class ModemMock extends Modem {
 
     public get exec(): ExecControl {
         return this.execManager;
+    }
+
+    public get images(): ImagesControl {
+        return this.imageManager;
     }
 
     public get containers(): ContainersControl {

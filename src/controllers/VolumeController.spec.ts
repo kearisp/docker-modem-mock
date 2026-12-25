@@ -1,5 +1,5 @@
 import {describe, it, expect} from "@jest/globals";
-import {FileSystem} from "@wocker/core";
+import {FileSystem} from "@wocker/helpers";
 import Docker from "dockerode";
 import {ModemMock} from "../makes/ModemMock";
 import {Fixtures} from "../makes/Fixtures";

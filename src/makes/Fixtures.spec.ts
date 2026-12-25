@@ -1,5 +1,5 @@
 import {describe, it, beforeEach, expect, jest} from "@jest/globals";
-import {FileSystem, FileSystemDriver} from "@wocker/core";
+import {FileSystem, FileSystemDriver} from "@wocker/helpers";
 import {Readable, Writable} from "stream";
 import {vol} from "memfs";
 import {Fixtures} from "./Fixtures";

@@ -1,3 +1,5 @@
+export {FileSystem} from "@wocker/helpers";
+export type {FileSystemDriver} from "@wocker/helpers";
 export * from "./makes/Fixtures";
 export * from "./makes/ModemMock";
 export * from "./makes/ModemRecorder";
@@ -15,4 +17,6 @@ export * from "./types/ExecParams";
 export * from "./types/ExecQueue";
 export * from "./types/ExecReply";
 export * from "./types/ExecStartParams";
+export * from "./types/ImageOptions";
+export * from "./types/ImagesControl";
 export * from "./types/Output";

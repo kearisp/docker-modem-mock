@@ -15,9 +15,11 @@ A mock implementation of `docker-modem` for testing purposes. This package allow
 - **Image Management**: Pulling, building, listing, inspecting, and deleting images.
 - **Container Lifecycle**: Creating, starting, stopping, listing, and inspecting containers.
 - **Volume Management**: Creating, listing, inspecting, pruning, and removing volumes, including `Binds` and `Mounts` of containers.
-- **Exec, Wait and Logs**: Set the output and exit codes of commands and containers, and check what was executed.
+- **Exec, Attach, Wait and Logs**: Set the output and exit codes of commands and containers, and check what was executed.
 - **Fixture-based Responses**: Use pre-recorded or custom fixtures to simulate Docker API responses for complex operations like `pull` and `build`.
 - **Dockerode Integration**: Seamlessly works with `dockerode` by replacing its underlying modem.
+- **System Information**: `ping`, `version` and `info`.
+- **Clear Errors**: A Docker API method that isn't supported fails with `statusCode` `501` and names the route.
 - **Mock Support**: Detailed list of supported Docker API methods can be found in [MOCK_SUPPORT.md](https://github.com/kearisp/docker-modem-mock/blob/master/MOCK_SUPPORT.md).
 
 ## Installation
@@ -25,6 +27,8 @@ A mock implementation of `docker-modem` for testing purposes. This package allow
 ```bash
 npm install docker-modem-mock --save-dev
 ```
+
+Node.js 22 or newer is required.
 
 ## Usage
 
@@ -39,6 +43,26 @@ const docker = new Docker({
         mockFixtures: Fixtures.fromPath("./test/fixtures")
     })
 });
+```
+
+### Images Without Fixtures
+
+Fixtures are needed only to replay a real `pull` or `build`. To create containers, it's enough to add an image:
+
+```typescript
+const modem = new ModemMock();
+const docker = new Docker({modem});
+
+modem.images.add("my-app:1", {
+    // The same fields as in the inspect response, all of them are optional
+    Config: {
+        Cmd: ["npm", "start"],
+        Labels: {role: "web"}
+    }
+});
+
+await docker.pull("my-app:1"); // "Status: Image is up to date for my-app:1"
+await docker.createContainer({Image: "my-app:1"});
 ```
 
 ### Pulling an Image
@@ -125,6 +149,17 @@ modem.containers.log("app", {stdout: "ready\n"});
 modem.containers.exit("app", 1);
 ```
 
+The same output goes to `container.attach()` and `docker.run()`. What the code sends to a container created with `OpenStdin: true` is recorded:
+
+```typescript
+const stream = await container.attach({stream: true, stdin: true, stdout: true, stderr: true, hijack: true});
+
+await container.start();
+stream.write("yes\n");
+
+modem.containers.stdin("app").toString(); // "yes\n"
+```
+
 ## Fixtures Structure
 
 The mock relies on a specific directory structure for fixtures:
@@ -172,9 +207,10 @@ This script will record the pull response for the image to the `your-fixtures-di
 
 Inherits from `Modem`.
 
-- `constructor(options: Options)`
+- `constructor(options?: Options)`
   - `mockFixtures`: Optional `Fixtures` instance to load initial data.
 - `registerFixtures(fixtures: Fixtures)`: Registers additional fixtures.
+- `images.add(name: string, options?)`: Adds an image without fixtures and returns its id. Without `Config.Cmd` and `Config.Entrypoint` its command is `sh`. The previous image with the same name loses the tag.
 - `exec.for(containerName: string, command?: string | string[] | RegExp)`: Replies and calls of the commands in a container.
   - `reply(...replies)`: Replaces the replies. A reply is `{stdout, stderr, exitCode, waitStdin}` or a function that returns it.
   - `calls`: The recorded commands.
@@ -182,12 +218,44 @@ Inherits from `Modem`.
 - `containers.onStart(name: string | RegExp, run)`: Sets what a container does on every start: `{stdout, stderr, exitCode}` or a function that returns it.
 - `containers.log(nameOrId, {stdout, stderr})`: Adds output to the logs of a container.
 - `containers.exit(nameOrId, exitCode = 0)`: Makes a running container exit.
-- `reset()`: Resets the whole state: Docker objects, fixtures, replies, recorded calls, `onStart` handlers and logs. Open streams end, pending `wait` requests are rejected.
+- `containers.stdin(nameOrId)`: A `Buffer` with everything the attached streams have sent to a container since its last start.
+- `reset()`: Resets the whole state: Docker objects (added images too), fixtures, replies, recorded calls, `onStart` handlers and logs. Open streams end, pending `wait` requests are rejected.
 
 ### `Fixtures`
 
-- `static fromPath(path: string)`: Creates a `Fixtures` instance from a filesystem path.
-- `static fromFS(fs: FileSystem)`: Creates a `Fixtures` instance from a `docker-modem-mock` FileSystem.
+- `static fromPath(path: string, driver?: FileSystemDriver)`: Creates a `Fixtures` instance from a filesystem path. `driver` replaces Node's `fs`, for example with `memfs`.
+- `static fromFS(fs: FileSystem)`: Creates a `Fixtures` instance from a `FileSystem`.
+
+`FileSystem` and `FileSystemDriver` are exported from `docker-modem-mock` and come from `@wocker/helpers`.
+
+The other public methods of `Fixtures` (`imageInspect`, `hasPull`, `pull`, `hasBuild`, `build` and the ones for recording) can be overridden, for example to have every image without files.
+
+## Compatibility
+
+The versions follow [Semantic Versioning](https://semver.org). Within 1.x these stay compatible:
+
+- everything exported from `docker-modem-mock`, with its public methods and types;
+- the structure of the fixtures;
+- the methods and parameters listed in [MOCK_SUPPORT.md](https://github.com/kearisp/docker-modem-mock/blob/master/MOCK_SUPPORT.md);
+- the supported versions of Node.js and `docker-modem`.
+
+These aren't a part of the public API and may change in any version:
+
+- `protected` members and files inside `lib`;
+- texts of error messages, generated ids and names.
+
+The mock follows the behavior of the real Docker. A minor version may add a method that failed with `501` before, add fields to a response, or correct a response that differs from Docker, so a test that relied on the difference may need a change. Such corrections are listed in the [release notes](https://github.com/kearisp/docker-modem-mock/releases).
+
+### Upgrading from 0.0.x
+
+- Use Node.js 22 or newer.
+- Import `FileSystem` and `FileSystemDriver` from `docker-modem-mock` instead of `@wocker/core`.
+- Copy the records you used from `node_modules/docker-modem-mock/fixtures` to your project, or add the images with `modem.images.add()`.
+- Make sure your own image fixtures have `Config.Cmd` or `Config.Entrypoint`, or pass `Cmd` to `createContainer()`: a container without a command fails with `400`.
+- Expect Docker's errors where the mock used to be silent: a container name in use (`409`), removing a running container without `force` (`409`), stopping a stopped container (`304`), removing an image in use (`409`), an unknown filter (`400`).
+- Check `statusCode` `501` instead of the message `Route ... not found` for a method that isn't supported.
+
+The full list is in the [release notes](https://github.com/kearisp/docker-modem-mock/releases/tag/v1.0.0).
 
 ## License
 

@@ -1,20 +1,31 @@
+/** The inspect response of an image, as it is recorded in a fixture. */
 export type Image = {
     Id: string;
     RepoTags: string[];
-    ParentId?: string;
-    Labels: {
-        [name: string]: string;
-    };
-    Created: number;
+    RepoDigests?: string[];
+    Parent?: string;
+    Created: string;
+    Size?: number;
+    Descriptor?: Record<string, any>;
     Config: {
+        User?: string;
+        Env?: string[] | null;
+        Cmd?: string[] | null;
+        Entrypoint?: string[] | null;
+        WorkingDir?: string;
         ExposedPorts?: {
             [port: string]: {};
-        };
-        Labels: {
+        } | null;
+        Labels?: {
             [key: string]: string;
-        };
+        } | null;
         Volumes?: {
             [path: string]: {};
         } | null;
+        Healthcheck?: Record<string, any>;
+        StopSignal?: string;
+        StopTimeout?: number;
+        Shell?: string[];
     };
+    [key: string]: any;
 };

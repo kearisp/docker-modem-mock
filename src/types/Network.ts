@@ -7,6 +7,7 @@ export type Network = {
     Internal: boolean;
     Attachable: boolean;
     Ingress: boolean;
+    EnableIPv4: boolean;
     EnableIPv6: boolean;
     IPAM: {
         Driver: string;

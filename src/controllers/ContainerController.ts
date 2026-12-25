@@ -1,3 +1,4 @@
+import {hostname} from "os";
 import {
     Controller,
     Get,
@@ -16,9 +17,14 @@ import {ContainerLogs} from "../makes/ContainerLogs";
 import {ContainerManager} from "../makes/ContainerManager";
 import {DockerService, DockerStorage} from "../makes/DockerStorage";
 import {ExecManager} from "../makes/ExecManager";
+import {buildEndpoint} from "../utils/buildEndpoint";
 import {generateId} from "../utils/generateId";
 import {Container, PortBindings} from "../types/Container";
 import {buildPorts, hostIps, parsePortKey} from "../utils/ports";
+import {buildContainerConfig, formatCommand, getCommand, validateCommand} from "../utils/containerConfig";
+import {buildHostConfig} from "../utils/hostConfig";
+import {humanDuration} from "../utils/humanDuration";
+import {clone} from "../utils/clone";
 import {ContainerStatus} from "../types/ContainerStatus";
 import {isTrue} from "../utils/isTrue";
 import {resolveMounts} from "../utils/mounts";
@@ -42,25 +48,16 @@ export class ContainerController {
     ) {}
 
     protected getStatus(container: Container): string {
-        if(!container.State.Running || !container.State.StartedAt) {
-            return container.State.Status;
+        const {Running, Paused, StartedAt, FinishedAt, ExitCode} = container.State,
+              since = (date: Date): string => humanDuration(Date.now() - date.getTime());
+
+        if(Running && StartedAt) {
+            return `Up ${since(StartedAt)}${Paused ? " (Paused)" : ""}`;
         }
 
-        const diff = Math.floor((new Date().getTime() - container.State.StartedAt.getTime()) / 1000);
-
-        if(diff < 60) {
-            return `Up ${diff} seconds`;
-        }
-
-        if(diff < 3600) {
-            return `Up ${Math.floor(diff / 60)} minutes`;
-        }
-
-        if(diff < 86400) {
-            return `Up ${Math.floor(diff / 3600)} hours`;
-        }
-
-        return `Up ${Math.floor(diff / 86400)} days`;
+        return FinishedAt
+            ? `Exited (${ExitCode}) ${since(FinishedAt)} ago`
+            : "Created";
     }
 
     protected getPortsMap(container: Container) {
@@ -140,15 +137,61 @@ export class ContainerController {
         container.Ports = buildPorts(Object.keys(container.Config.ExposedPorts), container.HostConfig.PortBindings);
     }
 
+    /** The networks may have been removed, or created again with the same names, since the last run. */
+    protected joinNetworks(container: Container): void {
+        const endpoints = Object.entries(container.NetworkSettings.Networks).map(([name, endpoint]) => {
+            const network = this.storage.getNetwork(name);
+
+            if(!network) {
+                const message = `failed to set up container networking: network ${name} not found`;
+
+                Object.assign(container.State, {ExitCode: 128, Error: message});
+
+                throw new HttpException(404, message);
+            }
+
+            return {endpoint, network};
+        });
+
+        for(const {endpoint, network} of endpoints) {
+            endpoint.NetworkID = network.Id;
+        }
+    }
+
+    protected async run(container: Container): Promise<void> {
+        try {
+            this.joinNetworks(container);
+            this.bindPorts(container);
+
+            await this.containers.start(container);
+        }
+        catch(err) {
+            if(!container.State.Running) {
+                this.containerLogs.end(container);
+            }
+
+            // Docker doesn't keep a container with AutoRemove when it fails to start
+            if(container.HostConfig.AutoRemove && !container.State.Running) {
+                this.containers.remove(container, {volumes: true});
+            }
+
+            throw err;
+        }
+    }
+
     @Get("json")
     public list(@Query() query: DockerService.ListContainerOptions) {
         return this.storage.listContainer(query).map((container) => {
             return {
                 Id: container.Id,
                 Names: [`/${container.Name}`],
-                Image: container.Image,
-                ImageID: "",
-                Created: container.Created,
+                // Docker shows the id when the name doesn't belong to the image of the container anymore
+                Image: this.storage.getImage(container.Config.Image)?.Id === container.Image
+                    ? container.Config.Image
+                    : container.Image,
+                ImageID: container.Image,
+                Command: formatCommand(container.Config),
+                Created: Math.floor(container.Created.getTime() / 1000),
                 State: container.State.Status,
                 Status: this.getStatus(container),
                 Ports: container.State.Running ? container.Ports : [],
@@ -167,8 +210,6 @@ export class ContainerController {
     ) {
         const {
             Image: imageName,
-            Labels = {},
-            Tty = false,
             ExposedPorts = {},
             Volumes: volumes = null,
             HostConfig: {
@@ -182,11 +223,15 @@ export class ContainerController {
             } = {}
         } = body;
 
-        const image = this.storage.getImage(imageName);
+        validateCommand(body);
 
-        if(!image) {
-            throw new HttpException(404, `No such image: ${imageName}`);
+        if(isTrue(body.HostConfig?.AutoRemove) && !["", "no"].includes(body.HostConfig.RestartPolicy?.Name || "")) {
+            throw new HttpException(400, "can't create 'AutoRemove' container with restart policy");
         }
+
+        const image = this.storage.resolveImage(`${imageName}`);
+
+        const name = this.storage.resolveContainerName(body.name);
 
         // Resolve which network names the container references: the (implicit or explicit) NetworkMode
         // plus every key of NetworkingConfig.EndpointsConfig. "container:<id>" shares another container's
@@ -201,31 +246,19 @@ export class ContainerController {
             networkNames.add(resolvedNetworkMode);
         }
 
-        for(const name of networkNames) {
-            if(!this.storage.getNetwork(name)) {
-                throw new HttpException(404, `network ${name} not found`);
-            }
-        }
-
         const networks: Container["NetworkSettings"]["Networks"] = {};
 
-        for(const name of networkNames) {
-            const network = this.storage.getNetwork(name)!;
-            const endpointConfig = EndpointsConfig[name] || {};
+        for(const idOrName of networkNames) {
+            const network = this.storage.getNetwork(idOrName);
 
-            networks[name] = {
-                NetworkID: network.Id,
-                EndpointID: generateId(),
-                Gateway: "",
-                IPAddress: "",
-                IPPrefixLen: 0,
-                IPv6Gateway: "",
-                GlobalIPv6Address: "",
-                GlobalIPv6PrefixLen: 0,
-                MacAddress: "",
-                Aliases: endpointConfig.Aliases || null,
-                DriverOpts: endpointConfig.DriverOpts || null
-            };
+            if(!network) {
+                throw new HttpException(404, `network ${idOrName} not found`);
+            }
+
+            // The same network may be mentioned twice: by its name and by its id
+            if(!networks[network.Name] || EndpointsConfig[idOrName]) {
+                networks[network.Name] = buildEndpoint(network, EndpointsConfig[idOrName]);
+            }
         }
 
         const portBindings: PortBindings = {};
@@ -251,6 +284,27 @@ export class ContainerController {
             ...volumes || {}
         };
 
+        const id = generateId();
+
+        const hostConfig: Container["HostConfig"] = {
+            ...buildHostConfig(body.HostConfig),
+            ConsoleSize: body.HostConfig?.ConsoleSize || [0, 0],
+            NetworkMode: resolvedNetworkMode,
+            PortBindings: portBindings,
+            Binds
+        };
+
+        const config = buildContainerConfig(body, image, {
+            Hostname: resolvedNetworkMode === "host" ? hostname() : id.slice(0, 12),
+            Image: imageName,
+            ExposedPorts: exposedPorts,
+            Volumes: Object.keys(imageVolumes).length > 0 ? imageVolumes : null
+        });
+
+        if(!getCommand(config)[0]) {
+            throw new HttpException(400, "no command specified");
+        }
+
         // Creates the volumes that don't exist yet, so it goes last: nothing is created if the request fails
         const mounts = resolveMounts(this.storage, {
             binds: Binds,
@@ -259,8 +313,8 @@ export class ContainerController {
         });
 
         const container: Container = {
-            Id: generateId(),
-            Name: `${body.name}`,
+            Id: id,
+            Name: name,
             Image: image.Id,
             State: {
                 Running: false,
@@ -270,28 +324,13 @@ export class ContainerController {
                 Error: "",
                 ExitCode: 0
             },
-            HostConfig: {
-                ConsoleSize: [0, 0],
-                NetworkMode: resolvedNetworkMode,
-                PortBindings: portBindings,
-                Binds,
-                Mounts
-            },
+            HostConfig: hostConfig,
             Mounts: mounts,
             NetworkSettings: {
                 Networks: networks
             },
             Ports: buildPorts(Object.keys(exposedPorts), portBindings),
-            Config: {
-                Image: imageName,
-                Tty,
-                ExposedPorts: exposedPorts,
-                Volumes: Object.keys(imageVolumes).length > 0 ? imageVolumes : null,
-                Labels: {
-                    ...image.Config.Labels || {},
-                    ...Labels
-                }
-            },
+            Config: config,
             Created: new Date(),
             Params: {...body}
         };
@@ -305,20 +344,31 @@ export class ContainerController {
         };
     }
 
+    @Post("prune")
+    public prune(@Query() query: DockerService.PruneContainersOptions) {
+        const containers = this.storage.getStoppedContainers(query);
+
+        // The anonymous volumes stay, like in Docker
+        for(const container of containers) {
+            this.containers.remove(container);
+        }
+
+        return {
+            ContainersDeleted: containers.length > 0 ? containers.map(({Id}) => Id) : null,
+            SpaceReclaimed: 0
+        };
+    }
+
     @Get(":id/json")
     public inspect(@Param("id", ContainerPipe) container: Container) {
-        const image = this.storage.getImageById(container.Image);
-
-        if(!image) {
-            throw new HttpException(500, `Image ${container.Image} not found`);
-        }
+        const [path, args] = getCommand(container.Config);
 
         return {
             Id: container.Id,
             Name: `/${container.Name}`,
             Created: container.Created.toISOString(),
-            Path: "/usr/local/bin/docker-entrypoint.sh",
-            Args: ["/usr/local/bin/bun"],
+            Path: path,
+            Args: args,
             State: {
                 Status: container.State.Status,
                 Running: container.State.Running,
@@ -328,11 +378,11 @@ export class ContainerController {
                 Dead: false,
                 Pid: 0,
                 ExitCode: container.State.ExitCode,
-                Error: "",
+                Error: container.State.Error,
                 StartedAt: container.State.StartedAt ? container.State.StartedAt.toISOString() : "0001-01-01T00:00:00Z",
                 FinishedAt: container.State.FinishedAt ? container.State.FinishedAt.toISOString() : "0001-01-01T00:00:00Z"
             },
-            Image: image.Id,
+            Image: container.Image,
             ResolvConfPath: "",
             HostnamePath: "",
             HostsPath: "",
@@ -344,117 +394,13 @@ export class ContainerController {
             ProcessLabel: "",
             AppArmorProfile: "",
             ExecIDs: this.exec.getRunningIds(container),
-            HostConfig: {
-                Binds: container.HostConfig.Binds,
-                Mounts: container.HostConfig.Mounts || undefined,
-                ContainerIDFile: "",
-                LogConfig: {
-                    Type: "json-file",
-                    Config: {}
-                },
-                NetworkMode: container.HostConfig.NetworkMode,
-                PortBindings: container.HostConfig.PortBindings,
-                RestartPolicy: {
-                    Name: "no",
-                    MaximumRetryCount: 0
-                },
-                AutoRemove:false,
-                VolumeDriver: "",
-                VolumesFrom: null,
-                ConsoleSize: container.HostConfig.ConsoleSize,
-                CapAdd: null,
-                CapDrop: null,
-                CgroupnsMode: "host",
-                Dns:null,
-                DnsOptions: null,
-                DnsSearch: null,
-                ExtraHosts: null,
-                GroupAdd: null,
-                IpcMode: "private",
-                Cgroup: "",
-                Links: null,
-                OomScoreAdj: 0,
-                PidMode: "",
-                Privileged: false,
-                PublishAllPorts: false,
-                ReadonlyRootfs: false,
-                SecurityOpt: null,
-                UTSMode: "",
-                UsernsMode: "",
-                ShmSize: 67108864,
-                Runtime: "runc",
-                Isolation: "",
-                CpuShares: 0,
-                Memory: 0,
-                NanoCpus: 0,
-                CgroupParent: "",
-                BlkioWeight: 0,
-                BlkioWeightDevice: null,
-                BlkioDeviceReadBps: null,
-                BlkioDeviceWriteBps: null,
-                BlkioDeviceReadIOps: null,
-                BlkioDeviceWriteIOps: null,
-                CpuPeriod: 0,
-                CpuQuota: 0,
-                CpuRealtimePeriod: 0,
-                CpuRealtimeRuntime: 0,
-                CpusetCpus: "",
-                CpusetMems: "",
-                Devices: null,
-                DeviceCgroupRules: null,
-                DeviceRequests: null,
-                MemoryReservation:0,
-                MemorySwap: 0,
-                MemorySwappiness: null,
-                OomKillDisable: false,
-                PidsLimit: null,
-                Ulimits: null,
-                CpuCount: 0,
-                CpuPercent: 0,
-                IOMaximumIOps: 0,
-                IOMaximumBandwidth: 0,
-                MaskedPaths: [
-                    "/proc/asound", "/proc/acpi", "/proc/kcore", "/proc/keys", "/proc/latency_stats",
-                    "/proc/timer_list", "/proc/timer_stats", "/proc/sched_debug", "/proc/scsi",
-                    "/sys/firmware", "/sys/devices/virtual/powercap"
-                ],
-                ReadonlyPaths: [
-                    "/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"
-                ]
-            },
+            HostConfig: clone(container.HostConfig),
             GraphDriver: {
                 Data: null,
                 Name: "overlayfs"
             },
             Mounts: container.Mounts,
-            Config: {
-                Hostname: "36a07d831a95",
-                Domainname: "",
-                User: "",
-                AttachStdin: false,
-                AttachStdout: false,
-                AttachStderr: false,
-                Tty: container.Config.Tty,
-                OpenStdin: false,
-                StdinOnce: false,
-                Env: [
-                    "PATH=/usr/local/sbin:/usr/local/b in:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bun-node-fallback-bin",
-                    "BUN_RUNTIME_TRANSPILER_CACHE_PATH=0",
-                    "BUN_INSTALL_BIN=/usr/local/bin"
-                ],
-                Cmd: [
-                    "/usr/local/bin/bun"
-                ],
-                Image: "oven/bun:alpine",
-                ExposedPorts: container.Config.ExposedPorts,
-                Volumes: container.Config.Volumes,
-                WorkingDir: "/home/bun/app",
-                Entrypoint: [
-                    "/usr/local/bin/docker-entrypoint.sh"
-                ],
-                OnBuild: null,
-                Labels: container.Config.Labels || {}
-            },
+            Config: clone(container.Config),
             NetworkSettings: {
                 Bridge: "",
                 SandboxID: "",
@@ -495,15 +441,6 @@ export class ContainerController {
                         }
                     ])
                 )
-            },
-            ImageManifestDescriptor: {
-                mediaType: "application/vnd.oci.image.manifest.v1+json",
-                digest: "sha256:2cdc992a4322a4f82e07435700d22687a5f2101cbbbe2e4f9956eb490b07675b",
-                size: 1430,
-                platform: {
-                    architecture: "amd64",
-                    os: "linux"
-                }
             }
         };
     }
@@ -522,9 +459,7 @@ export class ContainerController {
             throw new HttpException(304, "container already started");
         }
 
-        this.bindPorts(container);
-
-        await this.containers.start(container);
+        await this.run(container);
 
         res.status(204);
     }
@@ -578,23 +513,44 @@ export class ContainerController {
 
     @Post(":id/restart")
     public async restart(@Param("id", ContainerPipe) container: Container, @Res() res: Response): Promise<void> {
-        this.containers.finish(container, 0);
-        this.bindPorts(container);
+        this.containers.finish(container, 0, {keep: true});
 
-        await this.containers.start(container);
+        await this.run(container);
 
         res.status(204);
     }
 
     @Post(":id/wait")
     public async wait(
-        @Param("id", ContainerPipe) container: Container,
+        @Param("id") id: string,
         @Query() query: {condition?: string},
         @Req() req: Request
     ) {
+        const container = this.storage.getContainer(id);
+
+        const exitCode = container
+            ? await this.containers.wait(container, query?.condition || undefined, req.options.abortSignal)
+            : this.containers.getRemovedExitCode(id);
+
+        if(exitCode === undefined) {
+            throw new HttpException(404, `No such container: ${id}`);
+        }
+
+        // The attached streams deliver the last output first, so it's complete when `docker.run()` is over
+        await new Promise((resolve) => setImmediate(resolve));
+
         return {
-            StatusCode: await this.containers.wait(container, query?.condition || undefined, req.options.abortSignal)
+            StatusCode: exitCode
         };
+    }
+
+    @Post(":id/attach")
+    public attach(
+        @Param("id", ContainerPipe) container: Container,
+        @Query() query: ContainerLogs.AttachOptions,
+        @Req() req: Request
+    ) {
+        return this.containerLogs.attach(container, query, req.options.abortSignal);
     }
 
     @Get(":id/logs")
@@ -618,9 +574,28 @@ export class ContainerController {
     }
 
     @Post(":id/rename")
-    public rename(@Param("id", ContainerPipe) container: Container, @Query() query: {name: string}, @Res() res: Response) {
-        this.exec.renameContainer(container, query.name);
-        container.Name = query.name;
+    public rename(@Param("id", ContainerPipe) container: Container, @Query() query: {name?: string}, @Res() res: Response) {
+        if(!query?.name) {
+            throw new HttpException(400, "Neither old nor new names may be empty");
+        }
+
+        if(this.storage.getContainerByName(query.name) === container) {
+            throw new HttpException(400, "Renaming a container with the same name as its current name");
+        }
+
+        let name: string;
+
+        try {
+            name = this.storage.resolveContainerName(`/${query.name.replace(/^\//, "")}`);
+        }
+        catch(err) {
+            throw err instanceof HttpException
+                ? new HttpException(err.status, `Error when allocating new name: ${err.message}`)
+                : err;
+        }
+
+        this.exec.renameContainer(container, name);
+        container.Name = name;
 
         res.status(204);
     }
@@ -663,23 +638,6 @@ export class ContainerController {
             ));
         }
 
-        this.storage.containers = this.storage.containers.filter((other) => {
-            return other !== container;
-        });
-
-        this.containers.remove(container);
-
-        if(!isTrue(query?.v)) {
-            return;
-        }
-
-        // Only anonymous volumes are removed along with the container, and only if nobody else uses them
-        for(const mount of container.Mounts) {
-            const volume = mount.Name ? this.storage.getVolume(mount.Name) : undefined;
-
-            if(volume && this.storage.isAnonymousVolume(volume) && this.storage.getVolumeUsers(volume.Name).length === 0) {
-                this.storage.removeVolume(volume.Name);
-            }
-        }
+        this.containers.remove(container, {volumes: isTrue(query?.v)});
     }
 }

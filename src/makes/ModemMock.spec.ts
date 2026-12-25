@@ -1,6 +1,5 @@
 import {describe, it, expect} from "@jest/globals";
-import {FileSystem} from "@wocker/core";
-import {Logger} from "@kearisp/cli";
+import {FileSystem} from "@wocker/helpers";
 import Docker from "dockerode";
 import {ModemMock} from "./ModemMock";
 import {ModemRecorder} from "./ModemRecorder";
@@ -43,7 +42,7 @@ describe("ModemMock", () => {
                           items: any[] = JSON.parse(`[${text}]`);
 
                     if(log) {
-                        Logger.info(items);
+                        console.log(items);
                     }
                 }
                 catch(err) {
@@ -54,6 +53,15 @@ describe("ModemMock", () => {
             stream.on("error", reject);
         });
     };
+
+    it("should be created without options", async (): Promise<void> => {
+        const docker = new Docker({
+            // @ts-ignore
+            modem: new ModemMock()
+        });
+
+        expect(await docker.listContainers()).toEqual([]);
+    });
 
     it("should pull image", async (): Promise<void> => {
         const {docker} = getContext("v1");
@@ -365,7 +373,7 @@ describe("ModemMock", () => {
         const list = await docker.listContainers();
 
         expect(list.length).toBe(1);
-        expect(list[0].Status).toMatch(/^Up \d+ seconds$/);
+        expect(list[0].Status).toMatch(/^Up (Less than a second|1 second|\d+ seconds)$/);
         expect(list[0].Ports).toEqual([
             {IP: "0.0.0.0", PrivatePort: 80, PublicPort: 80, Type: "tcp"},
             {IP: "::", PrivatePort: 80, PublicPort: 80, Type: "tcp"}

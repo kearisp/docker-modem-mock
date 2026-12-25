@@ -1,5 +1,4 @@
 import {DockerStorage} from "../../makes/DockerStorage";
-import {HttpException} from "../../exceptions/HttpException";
 import {Image} from "../../types/Image";
 import {Pipe} from "../metadata";
 
@@ -9,13 +8,7 @@ export class ImagePipe implements Pipe<string, Image> {
         protected readonly storage: DockerStorage
     ) {}
 
-    public transform(tag: string): Image {
-        const image = this.storage.getImage(tag);
-
-        if(!image) {
-            throw new HttpException(404, `Image ${tag} not found`);
-        }
-
-        return image;
+    public transform(idOrName: string): Image {
+        return this.storage.resolveImage(idOrName);
     }
 }

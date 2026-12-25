@@ -1,5 +1,6 @@
-import {FileSystem, FileSystemDriver} from "@wocker/core";
+import {FileSystem, FileSystemDriver} from "@wocker/helpers";
 import {Readable} from "stream";
+import {getBuildPath, getImagePath, getPullPath} from "../utils/fixturePaths";
 
 
 export class Fixtures {
@@ -8,7 +9,7 @@ export class Fixtures {
     ) {}
 
     public imageInspect(version: string, image: string, tag: string): any {
-        const path = `records/${version}/image/${image}/${tag}.json`;
+        const path = getImagePath(version, image, tag);
 
         if(!this.fs.exists(path)) {
             return null;
@@ -30,19 +31,19 @@ export class Fixtures {
     }
 
     public hasPull(version: string, image: string, tag: string): boolean {
-        return this.fs.exists(`records/${version}/pull/${image}/${tag}.jsonl`);
+        return this.fs.exists(getPullPath(version, image, tag));
     }
 
     public pull(version: string, image: string, tag: string): Readable {
-        return this.fs.createReadlineStream(`records/${version}/pull/${image}/${tag}.jsonl`);
+        return this.fs.createReadlineStream(getPullPath(version, image, tag));
     }
 
     public hasBuild(version: string, builderVersion: string, image: string, tag: string): boolean {
-        return this.fs.exists(`records/${version}/build-${builderVersion}/${image}/${tag}.jsonl`);
+        return this.fs.exists(getBuildPath(version, builderVersion, image, tag));
     }
 
     public build(version: string, builderVersion: string, image: string, tag: string): Readable {
-        return this.fs.createReadlineStream(`records/${version}/build-${builderVersion}/${image}/${tag}.jsonl`);
+        return this.fs.createReadlineStream(getBuildPath(version, builderVersion, image, tag));
     }
 
     public async recordPullStream(version: string, image: string, tag: string, stream: NodeJS.ReadableStream): Promise<void> {
@@ -73,19 +74,6 @@ export class Fixtures {
         });
 
         await this.recordStream(stream, target);
-    }
-
-    public recordJSON(data: any) {
-        const dir = "records";
-
-        if(!this.fs.exists(dir)) {
-            this.fs.mkdir(dir, {
-                recursive: true
-            });
-        }
-
-        this.fs.writeJSON(`${dir}/file.json`, data);
-        // this.fs.path("records")
     }
 
     public async recordStream(stream: NodeJS.ReadableStream, target: NodeJS.WritableStream): Promise<void> {

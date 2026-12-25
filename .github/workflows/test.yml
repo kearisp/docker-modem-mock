@@ -1,0 +1,55 @@
+name: Test
+
+on:
+    workflow_call:
+
+permissions:
+    contents: read
+
+jobs:
+    test:
+        name: Tests and package
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        steps:
+          - name: Checkout code
+            uses: actions/checkout@v7
+
+          - name: Setup Node.js
+            uses: actions/setup-node@v7
+            with:
+                node-version: 22
+
+          - name: Install dependencies
+            run: npm install
+
+          - name: Test
+            uses: ./.github/actions/test
+
+          - name: Build
+            run: npm run build
+
+          - name: Pack
+            run: |
+                mkdir "$RUNNER_TEMP/consumer"
+                npm pack --pack-destination "$RUNNER_TEMP"
+                cp test/package/* "$RUNNER_TEMP/consumer"
+
+          # Without @types/dockerode, so that the package has to bring all the types it needs
+          - name: Install the package
+            working-directory: ${{ runner.temp }}/consumer
+            run: |
+                npm init -y
+                npm install ../docker-modem-mock-*.tgz dockerode@5 typescript@5
+
+          - name: Check require
+            working-directory: ${{ runner.temp }}/consumer
+            run: node check.cjs
+
+          - name: Check import
+            working-directory: ${{ runner.temp }}/consumer
+            run: node check.mjs
+
+          - name: Check types
+            working-directory: ${{ runner.temp }}/consumer
+            run: npx tsc --noEmit --strict --esModuleInterop --module commonjs --target es2020 check.ts

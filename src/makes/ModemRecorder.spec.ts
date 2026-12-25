@@ -1,6 +1,5 @@
 import {describe, it, beforeEach, afterEach, jest, expect} from "@jest/globals";
-import {FileSystem, FileSystemDriver} from "@wocker/core";
-import {Logger} from "@kearisp/cli";
+import {FileSystem, FileSystemDriver} from "@wocker/helpers";
 import type Docker from "dockerode";
 import {vol} from "memfs";
 import {ModemMock} from "./ModemMock";
@@ -19,7 +18,7 @@ describe("ModemRecorder", (): void => {
                     return;
                 }
 
-                Logger.info(chunk.toString());
+                console.log(chunk.toString());
             });
             stream.on("end", resolve);
             stream.on("error", reject);
